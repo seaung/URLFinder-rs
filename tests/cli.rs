@@ -451,3 +451,151 @@ async fn headers_of_the_flags_are_sent() {
     assert_eq!(header("user-agent").as_deref(), Some("cli-ua"));
     assert_eq!(header("x-token").as_deref(), Some("abc"));
 }
+
+/// A page with sensitive information the way it turns up for real: in text
+/// and attributes, without the quotes upstream's rules want. One address is
+/// quoted, so that upstream's own rule has something to find too.
+const LEAKY: &str = r#"<html><head><title>Portal</title></head><body>
+<p>技术支持 13800138000</p><input type="hidden" id="ak" value="AKIAIOSFODNN7EXAMPLE">
+<script>var cfg = {password: "admin123", intranet: "http://192.168.1.10:8080/api",
+  contact: "dev@example.com"};</script></body></html>"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn added_info_rules_and_no_extra_rules() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(LEAKY)
+                .insert_header("content-type", "text/html; charset=utf-8"),
+        )
+        .mount(&server)
+        .await;
+    let url = format!("{}/", server.uri());
+    let dir = tempfile::tempdir().unwrap();
+
+    // By default the rule pack is on: its categories follow upstream's.
+    let out = run(&["-u", &url, "--no-banner"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let report = stdout(&out);
+    for expected in [
+        "13800138000",
+        "dev@example.com",
+        "AKIAIOSFODNN7EXAMPLE",
+        "password: \"admin123\"",
+        "192.168.1.10",
+    ] {
+        assert!(
+            report.contains(expected),
+            "stdout lacks {expected:?}:\n{report}"
+        );
+    }
+    let groups = [
+        "Phone",
+        "Email",
+        "Other",
+        "AccessKey",
+        "Credential",
+        "PrivateIp",
+    ];
+    let at: Vec<usize> = groups
+        .iter()
+        .map(|name| {
+            report
+                .find(&format!(" {name} "))
+                .expect("the group is listed")
+        })
+        .collect();
+    assert!(at.windows(2).all(|w| w[0] < w[1]), "{report}");
+
+    // The JSON report: upstream's five are always there, the added ones when
+    // they have a hit (in Go's key order).
+    let file = dir.path().join("report.json");
+    let out = run(&["-u", &url, "-o", file.to_str().unwrap(), "--no-banner"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let info = json["info"].as_object().unwrap();
+    let keys: Vec<&str> = info.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        [
+            "AccessKey",
+            "Credential",
+            "Email",
+            "IDcard",
+            "JWT",
+            "Other",
+            "Phone",
+            "PrivateIp"
+        ]
+    );
+    assert_eq!(info["IDcard"], serde_json::Value::Null);
+    assert_eq!(info["JWT"], serde_json::Value::Null);
+    assert_eq!(info["AccessKey"][0]["AccessKey"], "AKIAIOSFODNN7EXAMPLE");
+    assert_eq!(
+        info["Credential"][0]["Credential"],
+        "password: \"admin123\""
+    );
+    assert_eq!(info["PrivateIp"][0]["PrivateIp"], "192.168.1.10");
+    assert_eq!(info["Phone"][0]["Phone"], "13800138000");
+    assert!(
+        info["AccessKey"][0]["Source"]
+            .as_str()
+            .unwrap()
+            .starts_with("http://127.0.0.1"),
+        "{}",
+        info["AccessKey"][0]["Source"]
+    );
+
+    // Upstream's result set: the added rules are left out, upstream's own
+    // (the quoted address; the quoted intranet URL as a link) stay. Also with
+    // a config file written by `-i`, which carries them merged into the
+    // categories.
+    let config = dir.path().join("config.yaml");
+    let out = run(&["-i", config.to_str().unwrap(), "--no-banner"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(std::fs::read_to_string(&config).unwrap().contains("AKIA"));
+    for extra in [
+        vec!["--no-extra-rules"],
+        vec!["-i", config.to_str().unwrap(), "--no-extra-rules"],
+    ] {
+        let mut args = vec!["-u", url.as_str()];
+        args.extend_from_slice(&extra);
+        args.push("--no-banner");
+        let out = run(&args);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        let parity = stdout(&out);
+        assert!(parity.contains("dev@example.com"), "{parity}");
+        for absent in [
+            "AKIAIOSFODNN7EXAMPLE",
+            "13800138000",
+            "AccessKey",
+            "Credential",
+            "PrivateIp",
+        ] {
+            assert!(!parity.contains(absent), "stdout has {absent:?}:\n{parity}");
+        }
+    }
+    let parity = dir.path().join("parity.json");
+    let out = run(&[
+        "-u",
+        &url,
+        "--no-extra-rules",
+        "-o",
+        parity.to_str().unwrap(),
+        "--no-banner",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&parity).unwrap()).unwrap();
+    let keys: Vec<&str> = json["info"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(keys, ["Email", "IDcard", "JWT", "Other", "Phone"]);
+    assert_eq!(json["info"]["Phone"], serde_json::Value::Null);
+}

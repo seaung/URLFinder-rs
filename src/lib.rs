@@ -8,7 +8,8 @@
 //! - [`model`]   data model (`Link`, `TargetResult`, ...)
 //! - [`urlx`]    URL resolution / normalization helpers
 //! - [`rules`]   compiled regex rules and upstream-compatible extraction passes
-//! - [`config`]  upstream-compatible YAML configuration
+//! - [`config`]  upstream-compatible YAML configuration; the sensitive
+//!   information rules it adds to upstream's ([`config::EXTRA_INFO_FIND`])
 //! - [`net`]     HTTP client (rustls, proxies, retries)
 //! - [`extract`] URL / script / information extraction from documents
 //! - [`crawler`] scheduling: what is fetched, parsed and followed
@@ -32,7 +33,7 @@
 //!     net::Client::new(ClientOptions::default())?,
 //!     Arc::new(config.rules),
 //!     CrawlOptions { mode: 2, ..CrawlOptions::default() },
-//!     true,
+//!     true, // the extended passes and the added information rules
 //! )?;
 //! let (_keep, mut stop) = tokio::sync::watch::channel(false);
 //! let target = "https://example.com/".to_string();

@@ -88,7 +88,9 @@ impl<'a> Extractor<'a> {
         Extractor { rules, extra: true }
     }
 
-    /// Disable the extended passes (upstream parity mode).
+    /// Disable the extended passes (upstream parity mode). The rules are the
+    /// caller's: [`RuleSet::without_extra_info`] is the information rule set
+    /// upstream has.
     pub fn upstream_only(mut self) -> Self {
         self.extra = false;
         self

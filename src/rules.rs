@@ -5,6 +5,7 @@
 //! retried with `fancy-regex`, so any Go / Python rule works unchanged.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use crate::model::{InfoHit, LinkKind};
 use crate::urlx;
@@ -230,13 +231,20 @@ impl RuleSet {
         out
     }
 
-    /// Sensitive information hits of every `infoFind` category.
+    /// Sensitive information hits of every `infoFind` category, each
+    /// `(category, value)` once.
     pub fn find_info(&self, text: &str) -> Vec<InfoHit> {
-        let mut hits = Vec::new();
+        let mut hits: Vec<InfoHit> = Vec::new();
+        // Borrowed keys: a document with thousands of hits (a log full of
+        // intranet addresses) must not make this quadratic.
+        let mut seen: HashSet<(&str, &str)> = HashSet::new();
         for (category, rules) in &self.info_find {
             for rule in rules {
                 for m in rule.find_all(text) {
-                    if let Some(value) = m.captured() {
+                    let Some(value) = m.captured() else {
+                        continue;
+                    };
+                    if seen.insert((category.as_str(), value)) {
                         hits.push(InfoHit {
                             category: category.clone(),
                             value: value.to_string(),
@@ -246,6 +254,17 @@ impl RuleSet {
             }
         }
         hits
+    }
+
+    /// The rules URLFinder-rs adds to upstream's information categories
+    /// (`config::EXTRA_INFO_FIND`) left out: upstream's set, for a run that is
+    /// compared with upstream's.
+    pub fn without_extra_info(mut self) -> RuleSet {
+        for (_, rules) in &mut self.info_find {
+            rules.retain(|rule| !crate::config::is_extra_info_rule(rule.as_str()));
+        }
+        self.info_find.retain(|(_, rules)| !rules.is_empty());
+        self
     }
 
     /// `jsFiler` blacklist.
@@ -349,5 +368,63 @@ mod tests {
         );
         assert_eq!(clean_reference("a+b"), "a+b");
         assert_eq!(clean_reference("%zz"), "%zz");
+    }
+
+    #[test]
+    fn without_extra_info_is_upstreams_set() {
+        use crate::config::DEFAULT_INFO_FIND;
+        let upstream = crate::config::Config::builtin().rules.without_extra_info();
+        assert_eq!(upstream.info_find.len(), DEFAULT_INFO_FIND.len());
+        for ((name, rules), (category, patterns)) in
+            upstream.info_find.iter().zip(DEFAULT_INFO_FIND)
+        {
+            assert_eq!(name, category);
+            assert_eq!(
+                rules.iter().map(Rule::as_str).collect::<Vec<_>>(),
+                *patterns
+            );
+        }
+        // Wherever the rules came from: a file written by `-i` has the added
+        // ones merged into the categories, exactly like the built-in defaults.
+        let raw = crate::config::RawConfig::parse(&crate::config::default_yaml()).unwrap();
+        let written = crate::config::Config::from_raw(raw, None)
+            .unwrap()
+            .rules
+            .without_extra_info();
+        assert_eq!(written.info_find.len(), DEFAULT_INFO_FIND.len());
+        // A rule of the user's own that merely shares a category is kept.
+        let raw = crate::config::RawConfig::parse(
+            "infoFind:\n  Credential: ['(hunter2)']\n  Phone: ['\"(1\\d{10})\"']\n",
+        )
+        .unwrap();
+        let own = crate::config::Config::from_raw(raw, None)
+            .unwrap()
+            .rules
+            .without_extra_info();
+        assert_eq!(own.info_find.len(), 2);
+        assert_eq!(own.info_find[0].1.len(), 1);
+        assert_eq!(own.info_find[0].1[0].as_str(), "(hunter2)");
+    }
+
+    #[test]
+    fn info_hits_are_listed_once() {
+        let rules = &crate::config::Config::builtin().rules;
+        // In quotes, upstream's Email rule and the added one both match.
+        let hits = rules.find_info("var contact = \"dev@example.com\";");
+        let emails: Vec<&str> = hits
+            .iter()
+            .filter(|hit| hit.category == "Email")
+            .map(|hit| hit.value.as_str())
+            .collect();
+        assert_eq!(emails, ["dev@example.com"]);
+        // A log full of intranet addresses: the same one ten thousand times
+        // is a single hit, ten thousand different ones are ten thousand.
+        assert_eq!(rules.find_info(&"192.168.1.1 ".repeat(10_000)).len(), 1);
+        let log: String = (0..10_000)
+            .map(|i| format!("10.{}.{}.{} ", i / 65536, i / 256 % 256, i % 256))
+            .collect();
+        let hits = rules.find_info(&log);
+        assert_eq!(hits.len(), 10_000);
+        assert!(hits.iter().all(|hit| hit.category == "PrivateIp"));
     }
 }

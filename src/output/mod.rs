@@ -46,6 +46,19 @@ const INFO_ORDER: [(&str, &str); 5] = [
     ("Other", "Other"),
 ];
 
+/// The categories the built-in rule pack adds beyond upstream's five
+/// (`config::EXTRA_INFO_FIND`), in config order.
+fn added_categories() -> impl Iterator<Item = &'static str> {
+    crate::config::EXTRA_INFO_FIND
+        .iter()
+        .map(|(key, _)| *key)
+        .filter(|key| {
+            !INFO_ORDER
+                .iter()
+                .any(|(known, _)| known.eq_ignore_ascii_case(key))
+        })
+}
+
 const ALL_FORMATS: [Format; 4] = [Format::Json, Format::Csv, Format::Html, Format::Txt];
 
 /// Hits of one sensitive-information category.
@@ -194,12 +207,14 @@ fn split_links(
     (own, other)
 }
 
-/// Group information hits by category: upstream's five in its order, then any
-/// custom `infoFind` category in order of first appearance.
+/// Group information hits by category: upstream's five in its order, then the
+/// categories of the built-in rule pack in config order, then any custom
+/// `infoFind` category in order of first appearance.
 pub fn info_groups(records: &[InfoRecord]) -> Vec<InfoGroup> {
     let mut groups: Vec<InfoGroup> = Vec::new();
+    let known = |category: &str, key: &str| category.eq_ignore_ascii_case(key);
     for (key, label) in INFO_ORDER {
-        let hits = hits_of(records, &|category| category.eq_ignore_ascii_case(key));
+        let hits = hits_of(records, &|category| known(category, key));
         if !hits.is_empty() {
             groups.push(InfoGroup {
                 name: label.to_string(),
@@ -207,11 +222,19 @@ pub fn info_groups(records: &[InfoRecord]) -> Vec<InfoGroup> {
             });
         }
     }
+    for key in added_categories() {
+        let hits = hits_of(records, &|category| known(category, key));
+        if !hits.is_empty() {
+            groups.push(InfoGroup {
+                name: key.to_string(),
+                hits,
+            });
+        }
+    }
     for record in records {
         for hit in &record.hits {
-            let custom = !INFO_ORDER
-                .iter()
-                .any(|(key, _)| hit.category.eq_ignore_ascii_case(key));
+            let custom = !INFO_ORDER.iter().any(|(key, _)| known(&hit.category, key))
+                && !added_categories().any(|key| known(&hit.category, key));
             if !custom {
                 continue;
             }
@@ -508,12 +531,12 @@ mod tests {
                 hit("Phone", "13800000000"),
                 hit("jwt", "eyJother"),
                 hit("Email", "c@d.io"),
-                hit("ApiKey", "sk-1"),
+                hit("Token", "tok-1"),
             ],
         });
         result.infos.push(InfoRecord {
             source: "http://example.com/c.js".into(),
-            hits: vec![hit("apikey", "sk-2")],
+            hits: vec![hit("token", "tok-2")],
         });
 
         let groups = info_groups(&result.infos);
@@ -528,7 +551,7 @@ mod tests {
                 ("Email", 2),
                 ("JWT", 2),
                 ("Other", 1),
-                ("ApiKey", 2)
+                ("Token", 2)
             ]
         );
         assert_eq!(
@@ -538,16 +561,38 @@ mod tests {
                 ("c@d.io".to_string(), "http://example.com/b.js".to_string())
             ]
         );
-        // `apikey` is the same custom category and keeps the name of its first hit.
+        // `token` is the same custom category and keeps the name of its first hit.
         assert_eq!(
             groups[4]
                 .hits
                 .iter()
                 .map(|(value, _)| value.as_str())
                 .collect::<Vec<_>>(),
-            ["sk-1", "sk-2"]
+            ["tok-1", "tok-2"]
         );
         assert!(info_groups(&[]).is_empty());
+    }
+
+    #[test]
+    fn added_categories_come_in_config_order() {
+        use crate::model::InfoHit;
+        let hit = |category: &str, value: &str| InfoHit {
+            category: category.into(),
+            value: value.into(),
+        };
+        // Found out of their order, and around a custom category.
+        let mut result = TargetResult::new("http://example.com/", "example.com");
+        result.infos.push(InfoRecord {
+            source: "http://example.com/a.js".into(),
+            hits: vec![hit("PrivateKey", "pem"), hit("Zebra", "z")],
+        });
+        result.infos.push(InfoRecord {
+            source: "http://example.com/b.js".into(),
+            hits: vec![hit("credential", "c"), hit("AccessKey", "a")],
+        });
+        let groups = info_groups(&result.infos);
+        let names: Vec<&str> = groups.iter().map(|group| group.name.as_str()).collect();
+        assert_eq!(names, ["AccessKey", "PrivateKey", "Credential", "Zebra"]);
     }
 
     #[test]

@@ -82,6 +82,170 @@ pub const DEFAULT_INFO_FIND: &[(&str, &[&str])] = &[
     ),
 ];
 
+/// A name a secret is stored under, at the end of its identifier: `password`,
+/// `db_password`, `JWT_SECRET`, `apiKey`, `accessKeySecret`, `密码` ... The
+/// leading run absorbs whatever the name is prefixed with, so the match starts
+/// at the identifier's first character.
+macro_rules! secret_name {
+    () => {
+        r#"[a-z0-9_.-]*(?:密码|口令|密钥|secret[_-]?key|secret|token|passw(?:or)?d|pwd|api[_-]?key|app[_-]?key|app[_-]?secret|client[_-]?secret|access[_-]?key|private[_-]?key)[0-9]*\b"#
+    };
+}
+
+/// A value of six or more characters, made of `$v`, with a digit among its
+/// first six: what a password, key or token looks like (`admin123`,
+/// `P@ssw0rd`, `dXNlcjpwYXNz`) and an i18n label does not (`Password`, `密码`).
+/// `$x` is `$v` without the digits.
+macro_rules! random_value {
+    ($v:literal, $x:literal) => {
+        concat!(
+            "(?:",
+            $x,
+            "{5,}[0-9]|",
+            $x,
+            "{4}[0-9]",
+            $v,
+            "|",
+            $x,
+            "{3}[0-9]",
+            $v,
+            "{2}|",
+            $x,
+            "{2}[0-9]",
+            $v,
+            "{3}|",
+            $x,
+            "[0-9]",
+            $v,
+            "{4}|[0-9]",
+            $v,
+            "{5})",
+            $v,
+            "*"
+        )
+    };
+}
+
+/// The information rules URLFinder-rs adds, in order: `(category, rules)`.
+/// The rules of a category upstream has (`Phone`, `Email`, `Jwt`) follow
+/// upstream's own; the rest are categories of their own. A config file's
+/// `infoFind` replaces all of them, as it replaces upstream's.
+///
+/// Upstream's rules want the value in quotes. These do not: what they look for
+/// is shaped like nothing else (a cloud access key ID, a PEM header, a
+/// `password: ...` assignment with a random-looking value), so a phone number
+/// in a table cell or a JWT in a query string is found as well. Every rule runs
+/// on the linear-time engine and is written in the syntax Go's uses too, so
+/// they can be pasted into upstream's `config.yaml`.
+pub const EXTRA_INFO_FIND: &[(&str, &[&str])] = &[
+    // Text, without the quotes: `<td>13800138000</td>`. With every prefix
+    // assigned so far (upstream's rule predates 162, 165, 170, 190 ...).
+    (
+        "Phone",
+        &[
+            r#"(?:^|[^0-9A-Za-z_.])(1(?:3[0-9]|4[5-9]|5[0-35-9]|6[2567]|7[0-8]|8[0-9]|9[0-35-9])[0-9]{8})\b"#,
+        ],
+    ),
+    // `mailto:` and text. The top level domain has to be a common one: that is
+    // what keeps `logo@2x.png` out.
+    (
+        "Email",
+        &[
+            r#"(?:^|[^A-Za-z0-9._%+-])([A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*@(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+(?:com|cn|net|org|io|cc|co|me|top|xyz|info|biz|name|mobi|wang|site|online|tech|vip|link|ltd|group|shop|club|email|team|run|fun|art|pro|dev|app|cloud|ai|us|uk|de|fr|jp|kr|hk|tw|sg|in|ru|eu|asia|edu|gov|tv|fm|im|to))\b"#,
+        ],
+    ),
+    // All three parts, as in `?token=eyJhbGciOi....`.
+    (
+        "Jwt",
+        &[r#"(?:^|[^A-Za-z0-9_-])(ey[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]*)"#],
+    ),
+    // Cloud access key IDs: AWS, Aliyun, Tencent Cloud.
+    (
+        "AccessKey",
+        &[
+            r#"\b((?:AKIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ASIA|ABIA|ACCA)[A-Z0-9]{16})\b"#,
+            r#"\b(LTAI[0-9A-Za-z]{12,24})\b"#,
+            r#"\b(AKID[0-9A-Za-z]{13,40})\b"#,
+        ],
+    ),
+    // Keys and tokens with a vendor prefix: Google, GitHub, GitLab, Slack,
+    // Stripe, OpenAI / Anthropic.
+    (
+        "ApiKey",
+        &[
+            r#"\b(AIza[0-9A-Za-z_-]{39})\b"#,
+            r#"\b(gh[pousr]_[0-9A-Za-z]{36,255}|github_pat_[0-9A-Za-z_]{40,255})\b"#,
+            r#"\b(glpat-[0-9A-Za-z_-]{20,40})\b"#,
+            r#"\b(xox[baprs]-[0-9A-Za-z-]{10,250})\b"#,
+            r#"\b([rp]k_live_[0-9A-Za-z]{24,99})\b"#,
+            r#"\b(sk-(?:ant-|proj-|svcacct-)?[0-9A-Za-z_-]{20,})"#,
+        ],
+    ),
+    (
+        "PrivateKey",
+        &[r#"(-----(?:BEGIN|END) [A-Z ]*PRIVATE KEY(?: BLOCK)?-----)"#],
+    ),
+    // A secret given a name, in a value with a digit in it (`password:
+    // "admin123"`, `密码：123456`), a hardcoded `Authorization` header, and a
+    // URI that carries its credentials (`mongodb://root:toor@host`).
+    (
+        "Credential",
+        &[
+            concat!(
+                r#"(?i)("#,
+                secret_name!(),
+                r#"["']?\s*(?::=|=>|[:=：])\s*["']"#,
+                random_value!(r#"[^\s"'`]"#, r#"[^\s"'`0-9]"#),
+                r#"["'])"#
+            ),
+            // Unquoted: `.env`, ini, properties, yaml, object literals, query
+            // strings. Stops at whatever separates (`&`, `,`, `"` ...).
+            concat!(
+                r#"(?i)("#,
+                secret_name!(),
+                r#"[ \t]*[:=：][ \t]*"#,
+                random_value!("[A-Za-z0-9!#$%*+./@^_~|-]", "[A-Za-z!#$%*+./@^_~|-]"),
+                ")"
+            ),
+            r#"(?i)((?:proxy-)?authorization["']?\s*[:=]\s*["']?(?:basic|bearer|token)\s+[a-z0-9._~+/=-]{12,})"#,
+            r#"(?i)\b([a-z][a-z0-9+.-]{1,20}://[^\s:/@?#"']{1,64}:[^\s/@?#"']{1,128}@[a-z0-9.-]{1,255}(?::[0-9]{1,5})?)"#,
+        ],
+    ),
+    // What an intranet API address or the cloud metadata endpoint looks like.
+    (
+        "PrivateIp",
+        &[
+            r#"(?:^|[^0-9A-Za-z_.])((?:10(?:\.[0-9]{1,3}){3}|(?:169\.254|172\.(?:1[6-9]|2[0-9]|3[01])|192\.168)(?:\.[0-9]{1,3}){2}))\b"#,
+        ],
+    ),
+];
+
+/// Upstream's categories with [`EXTRA_INFO_FIND`] merged in: what the tool
+/// scans with without a config file, and what `-i` writes.
+fn builtin_info_find() -> Vec<(String, Vec<String>)> {
+    let mut categories: Vec<(String, Vec<String>)> = Vec::new();
+    for (category, rules) in DEFAULT_INFO_FIND.iter().chain(EXTRA_INFO_FIND) {
+        match categories
+            .iter_mut()
+            .find(|(name, _)| name.eq_ignore_ascii_case(category))
+        {
+            Some((_, existing)) => existing.extend(rules.iter().map(|r| r.to_string())),
+            None => categories.push((category.to_string(), strs(rules))),
+        }
+    }
+    categories
+}
+
+/// Whether `pattern` is one of [`EXTRA_INFO_FIND`]: a rule `--no-extra-rules`
+/// leaves out, wherever the config got it from (a file written by `-i` carries
+/// them merged into the categories, like the built-in defaults).
+pub fn is_extra_info_rule(pattern: &str) -> bool {
+    EXTRA_INFO_FIND
+        .iter()
+        .flat_map(|(_, rules)| rules.iter())
+        .any(|rule| *rule == pattern)
+}
+
 pub const DEFAULT_RISKS: &[&str] = &["remove", "delete", "insert", "update", "logout"];
 
 pub const DEFAULT_JS_FUZZ_PATH: &[&str] = &[
@@ -141,12 +305,7 @@ impl RawConfig {
             headers: Some(default_headers()),
             js_find: Some(strs(DEFAULT_JS_FIND)),
             url_find: Some(strs(DEFAULT_URL_FIND)),
-            info_find: Some(
-                DEFAULT_INFO_FIND
-                    .iter()
-                    .map(|(c, r)| (c.to_string(), strs(r)))
-                    .collect(),
-            ),
+            info_find: Some(builtin_info_find()),
             risks: Some(strs(DEFAULT_RISKS)),
             js_filer: Some(strs(DEFAULT_JS_FILER)),
             url_filer: Some(strs(DEFAULT_URL_FILER)),
@@ -331,9 +490,27 @@ pub fn default_yaml() -> String {
         }
     }
     y.push_str("infoFind:\n");
-    for (category, rules) in DEFAULT_INFO_FIND.iter().copied() {
+    let categories = builtin_info_find();
+    let of_upstream = |category: &str| DEFAULT_INFO_FIND.iter().any(|(name, _)| *name == category);
+    // A comment says where the added rules (in a category of upstream's) and
+    // the added categories begin.
+    let first_added = categories
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .find(|category| !of_upstream(category));
+    for (category, rules) in &categories {
+        if Some(category.as_str()) == first_added {
+            y.push_str("  # 以下分类为 URLFinder-rs 新增 (不需要可整类删除)\n");
+        }
         y.push_str(&format!("  {}:\n", category));
-        for rule in rules {
+        let upstream = DEFAULT_INFO_FIND
+            .iter()
+            .find(|(name, _)| *name == category)
+            .map_or(0, |(_, rules)| rules.len());
+        for (i, rule) in rules.iter().enumerate() {
+            if i == upstream && upstream > 0 {
+                y.push_str("    # 以下为 URLFinder-rs 新增 (不需要可删除)\n");
+            }
             y.push_str("    - ");
             y.push_str(&yaml_scalar(rule));
             y.push('\n');
@@ -477,28 +654,16 @@ fn compile_rules(raw: &RawConfig) -> Result<RuleSet> {
     let url_filer = group!(url_filer, "urlFiler", DEFAULT_URL_FILER, false);
 
     // An absent infoFind keeps the built-in categories; `infoFind: {}` disables them.
-    let mut info_find = Vec::new();
-    match &raw.info_find {
-        None => {
-            for (category, patterns) in DEFAULT_INFO_FIND {
-                let name = format!("infoFind.{category}");
-                info_find.push((
-                    category.to_string(),
-                    compile_group(&name, &strs(patterns), true)?,
-                ));
-            }
-        }
+    let info_find = match &raw.info_find {
         Some(categories) => {
-            for (category, patterns) in categories {
-                let category = category.trim();
-                if category.is_empty() {
-                    bail!("配置文件正则错误: infoFind: 类别名不能为空");
-                }
-                let name = format!("infoFind.{category}");
-                info_find.push((category.to_string(), compile_group(&name, patterns, true)?));
-            }
+            compile_info(categories.iter().map(|(c, r)| (c.as_str(), r.as_slice())))?
         }
-    }
+        None => compile_info(
+            builtin_info_find()
+                .iter()
+                .map(|(c, r)| (c.as_str(), r.as_slice())),
+        )?,
+    };
 
     Ok(RuleSet {
         js_find,
@@ -507,6 +672,24 @@ fn compile_rules(raw: &RawConfig) -> Result<RuleSet> {
         url_filer,
         info_find,
     })
+}
+
+/// The categories of `infoFind` as `(category, rules)`; an empty category
+/// name is a config error.
+fn compile_info<'a, I>(categories: I) -> Result<Vec<(String, Vec<Rule>)>>
+where
+    I: IntoIterator<Item = (&'a str, &'a [String])>,
+{
+    let mut compiled = Vec::new();
+    for (category, patterns) in categories {
+        let category = category.trim();
+        if category.is_empty() {
+            bail!("配置文件正则错误: infoFind: 类别名不能为空");
+        }
+        let name = format!("infoFind.{category}");
+        compiled.push((category.to_string(), compile_group(&name, patterns, true)?));
+    }
+    Ok(compiled)
 }
 
 fn compile_group<S: AsRef<str>>(
@@ -558,10 +741,26 @@ mod tests {
         assert_eq!(patterns(&c.rules.url_filer), DEFAULT_URL_FILER);
         assert_eq!(c.js_fuzz_path, strs(DEFAULT_JS_FUZZ_PATH));
         assert_eq!(c.risks, strs(DEFAULT_RISKS));
+        // Upstream's categories, with its rules verbatim and first.
         let categories: Vec<_> = c.rules.info_find.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(categories, ["Phone", "Email", "IDcard", "Jwt", "Other"]);
-        for (i, (_, rules)) in c.rules.info_find.iter().enumerate() {
-            assert_eq!(patterns(rules), DEFAULT_INFO_FIND[i].1);
+        assert_eq!(
+            &categories[..DEFAULT_INFO_FIND.len()],
+            ["Phone", "Email", "IDcard", "Jwt", "Other"]
+        );
+        assert_eq!(
+            &categories[DEFAULT_INFO_FIND.len()..],
+            [
+                "AccessKey",
+                "ApiKey",
+                "PrivateKey",
+                "Credential",
+                "PrivateIp"
+            ]
+        );
+        for (i, (category, rules)) in DEFAULT_INFO_FIND.iter().enumerate() {
+            let (name, compiled) = &c.rules.info_find[i];
+            assert_eq!(name, category);
+            assert_eq!(&patterns(compiled)[..rules.len()], *rules);
         }
         assert_eq!(
             (c.timeout, c.thread, c.max, c.url_steps, c.js_steps),
@@ -619,6 +818,18 @@ mod tests {
         assert!(loaded.notices.is_empty());
         // Regexes are written single-quoted: a single backslash, as users expect.
         assert!(yaml.contains("- 'www\\.w3\\.org'"), "{yaml}");
+        // The added rules (in Phone / Email / Jwt) and the added categories
+        // are each marked, and the categories follow upstream's.
+        assert_eq!(
+            yaml.matches("    # 以下为 URLFinder-rs 新增 (不需要可删除)\n")
+                .count(),
+            3
+        );
+        assert!(
+            yaml.contains("  # 以下分类为 URLFinder-rs 新增 (不需要可整类删除)\n  AccessKey:\n"),
+            "{yaml}"
+        );
+        assert!(yaml.find("  Other:\n").unwrap() < yaml.find("  AccessKey:\n").unwrap());
     }
 
     #[test]
@@ -717,6 +928,176 @@ nope: 1
                 "jsSteps 500 过大, 已限制为 64".to_string()
             ]
         );
+    }
+
+    /// The hits of the added rules alone (`EXTRA_INFO_FIND`), sorted.
+    fn extra_hits(text: &str) -> Vec<(String, String)> {
+        let rules = RuleSet {
+            info_find: EXTRA_INFO_FIND
+                .iter()
+                .map(|(category, patterns)| {
+                    (
+                        category.to_string(),
+                        patterns.iter().map(|p| Rule::new(p).unwrap()).collect(),
+                    )
+                })
+                .collect(),
+            ..RuleSet::default()
+        };
+        let mut hits: Vec<(String, String)> = rules
+            .find_info(text)
+            .into_iter()
+            .map(|hit| (hit.category, hit.value))
+            .collect();
+        hits.sort();
+        hits
+    }
+
+    #[test]
+    fn added_rules_find_what_they_are_written_for() {
+        // Text and markup: nothing is in quotes.
+        let page = "<td>13800138000</td><p>联系方式：dev@example.com，或 me@163.com</p>\
+            <a href=\"mailto:hi@company.com.cn\">mail</a> 19312345678 138001380001";
+        assert_eq!(
+            extra_hits(page),
+            [
+                ("Email".into(), "dev@example.com".into()),
+                ("Email".into(), "hi@company.com.cn".into()),
+                ("Email".into(), "me@163.com".into()),
+                ("Phone".into(), "13800138000".into()),
+                ("Phone".into(), "19312345678".into()),
+            ]
+        );
+
+        // The assigned prefixes: 145, 162, 165, 166, 167, 170-178, 190-193,
+        // 195-199 ...; not 140, 154, 179, 194.
+        let assigned = [
+            "14512345678",
+            "16212345678",
+            "16512345678",
+            "16612345678",
+            "16712345678",
+            "17012345678",
+            "17812345678",
+            "19012345678",
+            "19312345678",
+            "19512345678",
+            "19912345678",
+        ];
+        let text = format!(
+            "{} 14012345678 15412345678 17912345678 19412345678",
+            assigned.join(" ")
+        );
+        let found: Vec<String> = extra_hits(&text)
+            .into_iter()
+            .map(|(category, value)| {
+                assert_eq!(category, "Phone");
+                value
+            })
+            .collect();
+        assert_eq!(found, assigned);
+
+        // A bundle with secrets left in it.
+        let jwt =
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let bundle = format!(
+            "var cfg = {{\n  password: \"admin123\",\n  \"api_key\": 'sk-1234567890abcdef0123456789',\n\
+             db_password: \"Tr0ub4dor&3\", secret: \"dXNlcjpwYXNzMTIzNDU2\",\n\
+             aws: \"AKIAIOSFODNN7EXAMPLE\", aliyun: \"LTAI5tExampleExample0e\",\n\
+             host: \"http://192.168.1.10:8080/api\", token: \"{jwt}\" }};\n\
+             Authorization: Bearer {jwt}\nconst dsn = \"mongodb://root:s3cret@10.0.0.5:27017/db\";\n\
+             -----BEGIN RSA PRIVATE KEY-----"
+        );
+        assert_eq!(
+            extra_hits(&bundle),
+            [
+                ("AccessKey".into(), "AKIAIOSFODNN7EXAMPLE".into()),
+                ("AccessKey".into(), "LTAI5tExampleExample0e".into()),
+                ("ApiKey".into(), "sk-1234567890abcdef0123456789".into()),
+                (
+                    "Credential".into(),
+                    "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c".into()
+                ),
+                (
+                    "Credential".into(),
+                    "api_key\": 'sk-1234567890abcdef0123456789'".into()
+                ),
+                ("Credential".into(), "db_password: \"Tr0ub4dor&3\"".into()),
+                (
+                    "Credential".into(),
+                    "mongodb://root:s3cret@10.0.0.5:27017".into()
+                ),
+                ("Credential".into(), "password: \"admin123\"".into()),
+                (
+                    "Credential".into(),
+                    "secret: \"dXNlcjpwYXNzMTIzNDU2\"".into()
+                ),
+                ("Credential".into(), format!("token: \"{jwt}\"")),
+                ("Jwt".into(), jwt.to_string()),
+                ("PrivateIp".into(), "10.0.0.5".into()),
+                ("PrivateIp".into(), "192.168.1.10".into()),
+                ("PrivateKey".into(), "-----BEGIN RSA PRIVATE KEY-----".into()),
+            ]
+        );
+
+        // Unquoted, the way `.env`, ini, yaml and query strings have it.
+        assert_eq!(
+            extra_hits(
+                "DB_PASSWORD=P@ssw0rd!\r\nspring.datasource.password=root123\r\n\
+                 redis.password = redisPASS\r\n<a>密码：admin888</a> \
+                 /login?password=123456&u=1\r\nAuthorization: Basic dXNlcjpwYXNz"
+            ),
+            [
+                (
+                    "Credential".into(),
+                    "Authorization: Basic dXNlcjpwYXNz".into()
+                ),
+                ("Credential".into(), "DB_PASSWORD=P@ssw0rd!".into()),
+                ("Credential".into(), "password=123456".into()),
+                (
+                    "Credential".into(),
+                    "spring.datasource.password=root123".into()
+                ),
+                ("Credential".into(), "密码：admin888".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn added_rules_leave_the_rest_alone() {
+        fn nothing(text: &str) {
+            assert!(extra_hits(text).is_empty(), "found: {:?}", extra_hits(text));
+        }
+        // `logo@2x.png` in its three spellings; numbers that merely look long.
+        nothing(
+            "src=\"images/logo@2x.png\" var icon = \"icon@2x.png\"; url(icon@3x.png) \
+             x = 1700000000000; y = 0.13800138000; uid = 138001380001",
+        );
+        // Labels and code, not values: a word has no digit, a property access
+        // is not in quotes.
+        nothing(
+            "password: \"Password\"; token: 'zh-CN'; secret: \"密码\"; \
+             tokenUrl: \"https://a1.io/v3/token\"; {password: e.password, token: getToken()}",
+        );
+        // Almost a key: one character short or long, or run into a word.
+        nothing(
+            "AKIAIOSFODNN7EXAMPLEX xAKIAIOSFODNN7EXAMPLE ghp_short task-123456789012345678901234",
+        );
+        // Almost an address: three octets, outside the private ranges, part of
+        // a version string or of a longer number.
+        nothing("192.168.1 172.32.0.1 10.0.19041.1 1.192.168.1.1 127.0.0.1");
+        // The domain is not one of the common ones.
+        nothing("admin@example.invalid foo@bar.baz root:s3cret@db.internal:27017");
+        // Upstream's rules are untouched: the same value in quotes is theirs.
+        let rules = &Config::builtin().rules;
+        let quoted = "contact = \"13800138000\"";
+        let phones: Vec<String> = rules
+            .find_info(quoted)
+            .into_iter()
+            .filter(|hit| hit.category == "Phone")
+            .map(|hit| hit.value)
+            .collect();
+        assert_eq!(phones, ["13800138000"]);
     }
 
     #[test]

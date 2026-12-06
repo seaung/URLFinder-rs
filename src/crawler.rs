@@ -146,14 +146,23 @@ struct State {
 }
 
 impl Crawler {
-    /// `extra` enables the extended extraction passes and the scanning of
-    /// blacklisted style sheets / source maps.
+    /// `extra` enables the extended extraction passes, the scanning of
+    /// blacklisted style sheets / source maps, and the information rules
+    /// URLFinder-rs adds ([`RuleSet::without_extra_info`] says which). Without
+    /// it the result set is upstream's.
     pub fn new(
         client: net::Client,
         rules: Arc<RuleSet>,
         opts: CrawlOptions,
         extra: bool,
     ) -> anyhow::Result<Crawler> {
+        // Parity mode: upstream's rules only, so that the result set is
+        // upstream's (the information rules URLFinder-rs adds go too).
+        let rules = if extra {
+            rules
+        } else {
+            Arc::new((*rules).clone().without_extra_info())
+        };
         let only = match opts.only.as_deref().map(str::trim) {
             Some(pattern) if !pattern.is_empty() => {
                 Some(Rule::new(pattern).map_err(|e| anyhow::anyhow!("-d 正则错误: {e}"))?)

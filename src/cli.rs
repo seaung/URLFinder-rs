@@ -180,7 +180,7 @@ pub struct Cli {
     #[arg(long = "no-progress")]
     pub no_progress: bool,
 
-    /// 只用上游的正则提取 (关闭 DOM 解析、启发式匹配和 source map 扫描)
+    /// 只用上游的规则提取 (关闭 DOM 解析、启发式匹配、source map 扫描和敏感信息规则包)
     #[arg(long = "no-extra-rules")]
     pub no_extra_rules: bool,
 

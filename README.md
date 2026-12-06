@@ -1,6 +1,6 @@
 # URLFinder-rs
 
-[pingc0y/URLFinder](https://github.com/pingc0y/URLFinder) 的 Rust 实现：抓取页面与 JS，提取其中的链接、脚本、域名和敏感信息（手机号、邮箱、身份证、JWT、密钥等）。
+[pingc0y/URLFinder](https://github.com/pingc0y/URLFinder) 的 Rust 实现：抓取页面与 JS，提取其中的链接、脚本、域名和敏感信息（手机号、邮箱、身份证、JWT、云密钥、硬编码凭据、内网地址等）。
 
 命令行参数与 `config.yaml` 和上游保持兼容，可以直接替换；在此之上补齐了上游正则抓不到的内容（DOM 属性、ES 模块 / `fetch` / 模板字符串、source map），并把输出流、退出码和并发控制做扎实。
 
@@ -8,9 +8,10 @@
 
 ## 功能特点
 
-- **与上游兼容**：同样的 `-u / -f / -ff / -m / -s / -z / -d / -o ...` 参数（含 `-max`、`-time`、`-u=value` 等写法），同样的 `config.yaml` 键名；默认规则与上游逐条一致。
+- **与上游兼容**：同样的 `-u / -f / -ff / -m / -s / -z / -d / -o ...` 参数（含 `-max`、`-time`、`-u=value` 等写法），同样的 `config.yaml` 键名；上游的规则逐条保留，扩展规则排在它们之后。
 - **抓取**：`-m 1` 只看入口页；`-m 2` 沿链接与脚本递归（`urlSteps` / `jsSteps` 可配）；`-m 3` 在此基础上不请求 `delete` / `remove` 等危险路由。支持 `<base href>`、重定向后按最终 URL 解析、GBK 等字符集、响应体上限。
-- **提取**：上游正则 + DOM 解析（未加引号的属性、HTML 实体、`iframe` / `form` / `srcset` / `meta refresh` / 内联 CSS）+ JS 启发式（`import` / `require` / `fetch` / `url:` 键 / 模板字符串）+ source map（`sourcesContent` 里的原始源码）。`--no-extra-rules` 可退回纯上游结果集。
+- **提取**：上游正则 + DOM 解析（未加引号的属性、HTML 实体、`iframe` / `form` / `srcset` / `meta refresh` / 内联 CSS）+ JS 启发式（`import` / `require` / `fetch` / `url:` 键 / 模板字符串）+ source map（`sourcesContent` 里的原始源码）。
+- **敏感信息规则包**：在上游 5 类之后追加规则——不带引号的手机号 / 邮箱 / JWT，以及新分类 `AccessKey`（AWS / 阿里云 / 腾讯云）、`ApiKey`（Google / GitHub / GitLab / Slack / Stripe / OpenAI ...）、`PrivateKey`（PEM 头）、`Credential`（`password: "admin123"`、`.env` 里的赋值、硬编码的 `Authorization`、带账号密码的连接串）、`PrivateIp`（`10.x` / `172.16-31.x` / `192.168.x` / `169.254.x`）。`--no-extra-rules` 一次性关掉全部扩展，结果集与上游一致。
 - **验证与 Fuzz**：`-s` 验证状态码、大小、标题和 302 跳转；`-z 1/2/3` 做目录递减 / 两级 / 三级组合 Fuzz；`jsFuzzPath` 探测脚本目录。
 - **输出**：控制台报告（按状态着色）、`--urls-only` 纯列表、`-o` 导出 JSON / CSV / HTML / TXT。结果走 stdout，banner / 状态 / 进度走 stderr，重定向和管道不受干扰。
 - **网络**：rustls（不依赖系统 OpenSSL）、HTTP/2、gzip / br / deflate、`-x` 代理、`-H` 自定义请求头、`--retry` 重试、`--host-concurrency` 单主机限速、`--max-body` 体积上限。
@@ -80,7 +81,7 @@ urlfinder-rs -ff targets.txt -o all.json               # 多个目标合并成�
 | `-v, --verbose` | 输出详细信息：配置来源、各目标失败的请求数 |
 | `--urls-only` | 只输出 URL 列表（每行一个），便于交给其他工具 |
 | `--no-color` / `--no-banner` / `--no-progress` | 关闭颜色 / banner / 进度条 |
-| `--no-extra-rules` | 只用上游的正则提取（关闭 DOM 解析、启发式匹配和 source map 扫描） |
+| `--no-extra-rules` | 只用上游的规则提取：关闭 DOM 解析、启发式匹配、source map 扫描和敏感信息规则包，结果集与上游一致 |
 | `--map-sources` | 把 source map 的 `sources` 列为链接 |
 | `--max-body <MB>` | 响应体读取上限，单位 MB，默认 10 |
 | `--completion <SHELL>` | 生成 shell 自动补全脚本并退出（bash / zsh / fish / powershell / elvish） |
@@ -129,12 +130,19 @@ infoFind:            # 敏感信息规则, 分类名可以自定义
   IDcard: [...]
   Jwt: [...]
   Other: [...]
+  AccessKey: [...]   # ↓ 以下 5 类为 URLFinder-rs 追加, 不需要可整类删除
+  ApiKey: [...]
+  PrivateKey: [...]
+  Credential: [...]
+  PrivateIp: [...]
 ```
 
 - 正则写在单引号里：反斜杠不需要转义，单引号本身写成两个单引号；规则需包含捕获组，结果取第一个非空捕获组。
 - 某个列表设为空 `[]` 即关闭对应功能；未知的键会被忽略并在 stderr 提示；不兼容 `regex` 引擎的语法（前瞻 / 后顾）自动改用 `fancy-regex` 执行。
 - **优先级：命令行 > 配置文件 > 内置默认**（上游是配置文件覆盖命令行）。
 - 没有配置文件时使用内置的默认配置，与 `-i` 生成的文件内容一致。
+- **敏感信息规则包**：内置默认的 `infoFind` = 上游 5 类（规则原样在前）+ 追加的规则。`Phone` / `Email` / `Jwt` 的追加规则排在各自类别末尾（`-i` 生成的文件里有注释标记），5 个新分类排在上游分类之后，报告也按这个顺序输出。与上游一样，写了自己的 `infoFind` 就整体替换，没有新增配置键。追加的规则只用 Go / RE2 也支持的语法，可以直接拷回上游的 `config.yaml`。
+- `--no-extra-rules` 按规则内容去掉追加的那些，所以不带 `-i`、带 `-i` 生成的文件、或在该文件上改过别的键，效果都一样；你自己写在同一分类下的规则会保留。
 
 ## 与上游的差异
 
@@ -151,6 +159,7 @@ infoFind:            # 敏感信息规则, 分类名可以自定义
 | 控制台 URL 列宽 | 平均 URL 长度 + 10 | 与最长 URL 对齐（上限 100 字符） |
 | 控制台 URL | 百分号解码后输出（`+` 会变空格） | 按请求时的样子输出，可直接复制 |
 | 空的信息分类 | 打印 | 不打印 |
+| 默认敏感信息规则 | 5 类，值须带引号 | 上游 5 类 + 规则包（不带引号的值、云密钥、凭据、内网地址），`--no-extra-rules` 退回 |
 | `-o 目录` | csv / json / html | 另加 txt（控制台报告的文本版） |
 | TLS | Go 标准库，不校验证书 | rustls，默认不校验，`--verify-tls` 开启 |
 
@@ -177,7 +186,7 @@ async fn main() -> anyhow::Result<()> {
         net::Client::new(ClientOptions::default())?,
         Arc::new(config.rules),
         CrawlOptions { mode: 2, ..CrawlOptions::default() },
-        true, // DOM / 启发式 / source map 扩展提取
+        true, // 扩展提取 + 敏感信息规则包; false = 上游的结果集
     )?;
     let (_keep, mut stop) = tokio::sync::watch::channel(false);
     let target = "https://example.com/".to_string();
@@ -189,7 +198,7 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
-模块划分：`config`（YAML 配置）→ `crawler`（调度与抓取）→ `verify`（`-s` 验证）→ `fuzz`（`-z`）→ `output`（报告）；`extract` 负责从文档中提取引用与信息，`net` 是 HTTP 客户端，`rules` 是规则编译。
+模块划分：`config`（YAML 配置；追加的敏感信息规则在 `config::EXTRA_INFO_FIND`）→ `crawler`（调度与抓取）→ `verify`（`-s` 验证）→ `fuzz`（`-z`）→ `output`（报告）；`extract` 负责从文档中提取引用与信息，`net` 是 HTTP 客户端，`rules` 是规则编译。`Crawler::new` 的最后一个参数为 `false` 时关闭全部扩展，得到上游的结果集。
 
 ## 退出码
 
