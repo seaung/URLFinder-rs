@@ -1,140 +1,215 @@
 # URLFinder-rs
-Rust实现的高性能URL提取工具，用于从网页中提取URL和敏感信息。
+
+[pingc0y/URLFinder](https://github.com/pingc0y/URLFinder) 的 Rust 实现：抓取页面与 JS，提取其中的链接、脚本、域名和敏感信息（手机号、邮箱、身份证、JWT、密钥等）。
+
+命令行参数与 `config.yaml` 和上游保持兼容，可以直接替换；在此之上补齐了上游正则抓不到的内容（DOM 属性、ES 模块 / `fetch` / 模板字符串、source map），并把输出流、退出码和并发控制做扎实。
+
+> 仅用于已获得授权的安全测试与信息收集。
 
 ## 功能特点
 
-- 多线程爬取，高效处理大量URL
-- 自动提取JavaScript文件中的URL
-- 敏感信息检测与提取
-- 多种输出格式支持（JSON、CSV、HTML）
-- 支持URL Fuzzing和JS路径Fuzzing
-- 灵活的过滤规则和匹配模式
+- **与上游兼容**：同样的 `-u / -f / -ff / -m / -s / -z / -d / -o ...` 参数（含 `-max`、`-time`、`-u=value` 等写法），同样的 `config.yaml` 键名；默认规则与上游逐条一致。
+- **抓取**：`-m 1` 只看入口页；`-m 2` 沿链接与脚本递归（`urlSteps` / `jsSteps` 可配）；`-m 3` 在此基础上不请求 `delete` / `remove` 等危险路由。支持 `<base href>`、重定向后按最终 URL 解析、GBK 等字符集、响应体上限。
+- **提取**：上游正则 + DOM 解析（未加引号的属性、HTML 实体、`iframe` / `form` / `srcset` / `meta refresh` / 内联 CSS）+ JS 启发式（`import` / `require` / `fetch` / `url:` 键 / 模板字符串）+ source map（`sourcesContent` 里的原始源码）。`--no-extra-rules` 可退回纯上游结果集。
+- **验证与 Fuzz**：`-s` 验证状态码、大小、标题和 302 跳转；`-z 1/2/3` 做目录递减 / 两级 / 三级组合 Fuzz；`jsFuzzPath` 探测脚本目录。
+- **输出**：控制台报告（按状态着色）、`--urls-only` 纯列表、`-o` 导出 JSON / CSV / HTML / TXT。结果走 stdout，banner / 状态 / 进度走 stderr，重定向和管道不受干扰。
+- **网络**：rustls（不依赖系统 OpenSSL）、HTTP/2、gzip / br / deflate、`-x` 代理、`-H` 自定义请求头、`--retry` 重试、`--host-concurrency` 单主机限速、`--max-body` 体积上限。
+- **体验**：Ctrl+C 优雅停止并输出已有结果、`--completion` 生成 shell 补全、Windows 控制台直接显示中文、明确的退出码。
 
-## 安装方法
+## 安装
 
 ### 从源码编译
 
+需要 Rust 1.85 或更新版本：
+
 ```bash
-# 克隆仓库
 git clone https://github.com/seaung/URLFinder-rs.git
 cd URLFinder-rs
-
-# 编译项目
 cargo build --release
-
-# 运行程序
-./target/release/urlfinder-rs --help
+./target/release/urlfinder-rs -h
 ```
 
-## 基本使用
-
-### 命令行参数
-
-```
-➜  URLFinder-rs git:(main) ./target/release/urlfinder-rs --help
-
- URLFinder-rs v0.1.0
- By: seaung
-
- A fast and comprehensive tool for extracting URLs
- and sensitive information from web pages
-
-Usage: urlfinder-rs [OPTIONS]
-
-Options:
-  -u, --url <URL>                目标URL
-  -f, --file <FILE>              批量URL文件路径
-  -F, --ff <UNIFIED_FILE>        统一处理批量URL结果
-  -a, --user-agent <USER_AGENT>  自定义User-Agent
-  -b, --base-url <BASE_URL>      自定义BaseURL
-  -c, --cookie <COOKIE>          Cookie设置
-  -d, --domain <DOMAIN>          指定域名(支持正则)
-  -i, --config <CONFIG>          配置文件路径
-  -m, --mode <MODE>              抓取模式: 1=正常, 2=深入, 3=安全深入 [default: 1]
-      --max <MAX_COUNT>          最大抓取数量
-  -o, --output <OUTPUT>          结果输出路径
-  -s, --status <STATUS>          状态码过滤
-  -t, --threads <THREADS>        线程数 [default: 50]
-      --time <TIMEOUT>           超时时间(秒) [default: 5]
-  -x, --proxy <PROXY>            代理设置
-  -z, --fuzz <FUZZ>              404链接Fuzz模式
-  -h, --help                     Print help
-  -V, --version                  Print version
-```
-
-### 使用场景示例
-
-#### 1. 扫描单个网站
+### Shell 补全
 
 ```bash
-# 基本扫描
-urlfinder-rs -u https://example.com
-
-# 使用深入模式扫描并输出结果到文件
-urlfinder-rs -u https://example.com -m 2 -o results/
+urlfinder-rs --completion bash > ~/.local/share/bash-completion/completions/urlfinder-rs
+urlfinder-rs --completion zsh  > "${fpath[1]}/_urlfinder-rs"
+urlfinder-rs --completion fish > ~/.config/fish/completions/urlfinder-rs.fish
 ```
 
-#### 2. 批量扫描多个网站
+```powershell
+urlfinder-rs --completion powershell > urlfinder-rs.ps1; . .\urlfinder-rs.ps1
+```
+
+## 快速开始
 
 ```bash
-# 从文件读取URL列表进行扫描
-urlfinder-rs -f urls.txt -t 100 --time 10
-
-# 统一处理多个URL的结果
-urlfinder-rs -F urls.txt -o combined_results/
+urlfinder-rs -u https://example.com                    # 抓取并打印
+urlfinder-rs -u example.com -s all -m 3                # 自动探测协议, 验证全部状态码, 安全深入模式
+urlfinder-rs -u https://example.com -s all -z 1        # 对 404 链接做目录 Fuzz
+urlfinder-rs -u https://example.com -m 2 --urls-only   # 只要 URL 列表
+urlfinder-rs -f targets.txt -s 200 -o out/             # 批量: 只保留 200, 导出到 out/<站点>/
+echo https://example.com | urlfinder-rs -f -           # 从标准输入读取目标
+urlfinder-rs -ff targets.txt -o all.json               # 多个目标合并成一份结果
 ```
 
-#### 3. 使用代理和自定义请求头
+## 命令行参数
 
-```bash
-# 使用代理
-urlfinder-rs -u https://example.com -x http://127.0.0.1:8080
+| 参数 | 说明 |
+|---|---|
+| `-u, --url <URL>` | 目标 URL（不带协议时自动探测 http / https） |
+| `-f, --file <FILE>` | 批量抓取：目标文件，每行一个，各自输出一份结果（`-` 读取标准输入） |
+| `--ff <FILE>` | 批量抓取，但全部目标视为同一个 URL 的结果（只输出一份结果） |
+| `-a, --user-agent <UA>` | 自定义 User-Agent |
+| `-b, --base-url <URL>` | 自定义 BaseURL：页面内相对路径的补全前缀 |
+| `-c, --cookie <COOKIE>` | Cookie |
+| `-d, --domain <REGEX>` | 指定获取的域名，支持正则表达式（只输出匹配的链接） |
+| `-i, --config [<FILE>]` | 加载 yaml 配置文件（不带值时为 `config.yaml`；文件不存在则创建默认配置后退出） |
+| `-m, --mode <MODE>` | 抓取模式：`1` normal（默认）/ `2` thorough / `3` security，见下文 |
+| `--max <N>` | 最大抓取链接数（默认 99999；未指定时取配置文件的 `max`） |
+| `-o, --output <PATH>` | 结果导出：目录（csv/json/html/txt 到 `<目录>/<站点>/`）或完整文件名（`.json` / `.csv` / `.html` / `.htm` / `.txt`，只导出一种）；`.` 为当前目录 |
+| `-s, --status <CODES>` | 显示指定状态码，`all` 为显示全部（多个状态码用 `,` 隔开） |
+| `-t, --threads <N>` | 线程数（默认 50；未指定时取配置文件的 `thread`） |
+| `--timeout <SECS>` | 超时时间，单位秒（默认 5；未指定时取配置文件的 `timeout`）；别名 `--time` |
+| `-x, --proxy <PROXY>` | 代理，格式 `http://username:password@127.0.0.1:8809` |
+| `-z, --fuzz <FUZZ>` | 对 404 链接进行 fuzz（只对主域名下的链接生效，需要与 `-s` 一起使用）：`1` 目录递减 / `2` 两级目录组合 / `3` 三级目录组合 |
+| `-H, --header <NAME: VALUE>` | 附加请求头，可重复（同名时覆盖 `-a` / `-c` 与配置文件） |
+| `--retry <N>` | 请求失败（超时 / 连接错误）后的重试次数，默认 0 |
+| `--verify-tls` | 校验 TLS 证书（默认不校验，与上游一致） |
+| `--host-concurrency <N>` | 单个主机的并发请求上限（默认与 `-t` 相同） |
+| `-v, --verbose` | 输出详细信息：配置来源、各目标失败的请求数 |
+| `--urls-only` | 只输出 URL 列表（每行一个），便于交给其他工具 |
+| `--no-color` / `--no-banner` / `--no-progress` | 关闭颜色 / banner / 进度条 |
+| `--no-extra-rules` | 只用上游的正则提取（关闭 DOM 解析、启发式匹配和 source map 扫描） |
+| `--map-sources` | 把 source map 的 `sources` 列为链接 |
+| `--max-body <MB>` | 响应体读取上限，单位 MB，默认 10 |
+| `--completion <SHELL>` | 生成 shell 自动补全脚本并退出（bash / zsh / fish / powershell / elvish） |
+| `-h, --help` / `-V, --version` | 帮助 / 版本 |
 
-# 设置自定义User-Agent和Cookie
-urlfinder-rs -u https://example.com -a "Mozilla/5.0" -c "session=abc123"
-```
+上游的单横线长参数（`-ff`、`-max`、`-time`）以及 `-u=value`、`-help` 的写法都照常可用。
 
-#### 4. 使用Fuzz模式发现隐藏资源
+## 抓取模式
 
-```bash
-# 对404页面进行基础Fuzz
-urlfinder-rs -u https://example.com -z 1
+| 模式 | 行为 |
+|---|---|
+| `-m 1`（默认） | 只抓取入口页面，提取其中的链接与脚本 |
+| `-m 2` | 沿页面链接深入 `urlSteps` 层、沿脚本 import 深入 `jsSteps` 层并解析脚本内容 |
+| `-m 3` | 与 `-m 2` 相同，但包含 `risks`（`delete`、`remove`、`logout` ...）的路由只记录、不请求 |
 
-# 对JS文件进行Fuzz
-urlfinder-rs -u https://example.com -z 2
+`urlSteps` / `jsSteps` / `risks` 可以在配置文件里改。`--max` 达到上限时结果会标注 `达到 -max 上限`。
 
-# 综合Fuzz模式
-urlfinder-rs -u https://example.com -z 3
-```
+## 输出
 
-## 抓取模式说明
-
-- **模式1（正常）**：只处理页面中的URL，适合快速扫描
-- **模式2（深入）**：处理页面URL和JS中的URL，提供更全面的发现
-- **模式3（安全深入）**：处理页面URL、JS URL和敏感信息，适合安全审计
+- **stdout 只有结果**：控制台报告、`--urls-only` 的 URL 列表，或 `-o` 写出的每个文件的 `NJS + MURL --> 路径`。`Target URL:`、`Spider OK`、`Start N Validate...`、进度条和 banner 都在 stderr，`urlfinder-rs -u example.com > out.txt` 得到的是干净的结果。
+- **`-o`**：给目录时导出四种格式到 `<目录>/<站点>/<站点>.{json,csv,html,txt}`；给文件名时只导出那一种。JSON 的键与上游一致：`domain` / `fuzz` / `info` / `js` / `jsOther` / `url` / `urlOther`（`-d` 时没有 `*Other`）。`--urls-only` 优先于 `-o`。
+- **`-f`** 每个目标一份结果，之间用一行 `----------------------------------------` 分隔；**`-ff`** 把所有目标合并成一份。
+- 管道被关闭（如 `| head`）时静默结束，不会因写入失败报错。
 
 ## 配置文件
 
-可以通过YAML格式的配置文件自定义工具行为：
+`-i config.yaml` 加载配置；键名与上游 `config.yaml` 完全兼容。不带值时 `-i` 等于 `-i config.yaml`，文件不存在则生成一份默认配置并退出。
 
 ```yaml
-# config.yaml 示例
-headers:
-  user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-  cookie: "session=abc123"
-  accept: "text/html,application/xhtml+xml,application/xml;q=0.9"
-  accept_language: "zh-CN,zh;q=0.9,en;q=0.8"
+proxy: ''            # 代理地址, -x 优先
+timeout: 5           # 超时秒数
+thread: 50           # 并发数
+urlSteps: 1          # -m 2/3 时页面链接深入的层数
+jsSteps: 3           # 脚本深入的层数
+max: 99999           # 最多记录的链接数
+headers:             # Cookie / User-Agent / Accept
+jsFind: [...]        # 脚本链接正则
+urlFind: [...]       # URL 正则
+jsFiler: [...]       # 丢弃匹配的脚本引用
+urlFiler: [...]      # 丢弃匹配的 URL
+risks: [...]         # -m 3 不请求的路由
+jsFuzzPath: [...]    # -s 阶段探测的脚本文件名 (login.js, app.js, ...)
+infoFind:            # 敏感信息规则, 分类名可以自定义
+  Phone: [...]
+  Email: [...]
+  IDcard: [...]
+  Jwt: [...]
+  Other: [...]
+```
 
-# URL匹配规则（正则表达式）
-url_patterns:
-  - "https?://[\w\-\.]+(:\d+)?(/[\w\-\./?%&=]*)?" 
-  - "(/[\w\-\./?%&=]+)+"
+- 正则写在单引号里：反斜杠不需要转义，单引号本身写成两个单引号；规则需包含捕获组，结果取第一个非空捕获组。
+- 某个列表设为空 `[]` 即关闭对应功能；未知的键会被忽略并在 stderr 提示；不兼容 `regex` 引擎的语法（前瞻 / 后顾）自动改用 `fancy-regex` 执行。
+- **优先级：命令行 > 配置文件 > 内置默认**（上游是配置文件覆盖命令行）。
+- 没有配置文件时使用内置的默认配置，与 `-i` 生成的文件内容一致。
 
-# JS匹配规则
-js_patterns:
-  - "https?://[\w\-\.]+(:\d+)?[\w\-\./?%&=]*\.js"
-  - "(/[\w\-\./?%&=]*\.js)+"
+## 与上游的差异
 
-# 敏感信息匹配规则
-sensitive_patterns:
-  - "(password|secret|token|key)\s*[=:]\s*['\\\
+除了新增的参数（`-H`、`--retry`、`--verify-tls`、`--host-concurrency`、`-v`、`--urls-only`、`--no-*`、`--map-sources`、`--max-body`、`--completion`、`-f -` 标准输入）和扩展的提取规则，还有这些有意的不同：
+
+| 行为 | 上游 | 本项目 |
+|---|---|---|
+| 参数与配置冲突 | 配置文件覆盖命令行 | 命令行优先 |
+| 输出流 | 全部在 stdout | 结果在 stdout，其余在 stderr |
+| 未指定目标 / 参数错误 | 退出码 0 | 退出码 1，提示 `参数错误: ...` |
+| Ctrl+C | 直接终止 | 停止请求并输出已有结果，退出码 130 |
+| 报告排序 | 选择排序，相同状态码的顺序会变 | 稳定排序 |
+| 主域分组 | URL 包含主域字符串即算 | 按可注册域名判断 |
+| 控制台 URL 列宽 | 平均 URL 长度 + 10 | 与最长 URL 对齐（上限 100 字符） |
+| 控制台 URL | 百分号解码后输出（`+` 会变空格） | 按请求时的样子输出，可直接复制 |
+| 空的信息分类 | 打印 | 不打印 |
+| `-o 目录` | csv / json / html | 另加 txt（控制台报告的文本版） |
+| TLS | Go 标准库，不校验证书 | rustls，默认不校验，`--verify-tls` 开启 |
+
+## 作为库使用
+
+```toml
+[dependencies]
+urlfinder_rs = { git = "https://github.com/seaung/URLFinder-rs" }   # 尚未发布到 crates.io
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
+anyhow = "1"
+```
+
+```rust
+use std::sync::Arc;
+use urlfinder_rs::config::Config;
+use urlfinder_rs::crawler::{CrawlOptions, Crawler};
+use urlfinder_rs::net::{self, ClientOptions};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    net::install_crypto_provider();
+    let config = Config::builtin();
+    let crawler = Crawler::new(
+        net::Client::new(ClientOptions::default())?,
+        Arc::new(config.rules),
+        CrawlOptions { mode: 2, ..CrawlOptions::default() },
+        true, // DOM / 启发式 / source map 扩展提取
+    )?;
+    let (_keep, mut stop) = tokio::sync::watch::channel(false);
+    let target = "https://example.com/".to_string();
+    let result = crawler.crawl(&target, &[target.clone()], &mut stop).await;
+    for link in &result.links {
+        println!("{}", link.url);
+    }
+    Ok(())
+}
+```
+
+模块划分：`config`（YAML 配置）→ `crawler`（调度与抓取）→ `verify`（`-s` 验证）→ `fuzz`（`-z`）→ `output`（报告）；`extract` 负责从文档中提取引用与信息，`net` 是 HTTP 客户端，`rules` 是规则编译。
+
+## 退出码
+
+| 代码 | 含义 |
+|---|---|
+| 0 | 完成（包括 `-h`、`--version`、`--completion`、`-i` 生成默认配置） |
+| 1 | 参数错误、目标文件 / 配置文件无法读取、目标无法连接、报告无法写入 |
+| 2 | 命令行无法解析（未知参数、缺少值） |
+| 130 | 被 Ctrl+C 中断，已输出中断前的结果 |
+
+## 开发
+
+```bash
+cargo test            # 单元测试 + 对本地 mock 服务器的端到端测试
+cargo clippy --all-targets
+cargo fmt --all -- --check
+```
+
+开发计划见 [docs/ROADMAP.md](docs/ROADMAP.md)。
+
+## 致谢
+
+默认规则、输出格式与命令行语义来自 [pingc0y/URLFinder](https://github.com/pingc0y/URLFinder)（MIT License）。

@@ -1,0 +1,76 @@
+# URLFinder-rs 开发路线图（ROADMAP）
+
+> 对标基线：[pingc0y/URLFinder](https://github.com/pingc0y/URLFinder)（沿用 Python 时代的 CLI / 配置语义，主干已用 Go 重写并在 2026.6 加固）。
+> 目标：**功能对齐上游，并在准确率、规则、工程化上超越上游。**
+
+## 已确认的决策
+
+| 事项 | 决定 |
+|---|---|
+| 人力 | 1 人全职 |
+| 配置兼容 | 与上游 `config.yaml` 键名完全兼容（`jsFind` / `urlFind` / `infoFind` / `jsFiler` / `urlFiler` / `risks` / `jsFuzzPath` / `urlSteps` / `jsSteps` / `max` / `thread` / `timeout` / `proxy` / `headers`，并兼容旧键 `infoFiler`） |
+| P5 高阶能力 | 纳入本期（`ast` / `browser` 以可选 feature 提供，不影响默认构建） |
+
+## 版本线
+
+| 版本 | 目标 |
+|---|---|
+| v0.1.1 | 止血：URL 拼接、规则预编译、HTML 转义、并发、依赖治理、CI |
+| v0.2.0 | **功能对齐上游**：递归调度、JS 深入、`-m 3` 安全深入、状态码验证、`-z` Fuzz、`-ff`、输出格式 |
+| v0.3.0 | 超越 · 准确率与规则：DOM 解析、JS 启发式、SourceMap、扩展敏感规则、端点归一化、被动源 |
+| v0.4.0 | 超越 · 工程与体验：更多参数、Ctrl+C 保存、HTML 报告 v2、补全、基准、模糊测试 |
+| v0.5.0 | 高阶可选能力：`ast`（swc 语法树提取）、`browser`（无头渲染 SPA） |
+| v1.0.0 | 发布：跨平台产物、Docker、文档 |
+
+## 阶段计划
+
+假设：1 人全职，人天为净开发时间（含单测）。W1 = 2026-12-07。
+
+| 阶段 | 周次 | 主要工作 | 验收 | 人天 |
+|---|---|---|---|---|
+| **P0 止血与地基** | W1 | 重写 URL 规范化；规则预编译和去重；修 HTML 转义；目标并发处理；解耦 `Crawler::new`；升级依赖；建 CI；补单测；修 README | 输出 URL 全部合法，CI 通过 | 5–6 |
+| **P1 核心对齐** | W2–W3 | 调度器（BFS、`urlSteps`/`jsSteps`、`max`、去重）；真正抓取并解析 JS；`-m 3` 改为危险路由拦截；协议自动识别；`<base>`、字符集、响应体上限；配置兼容上游、校验、自动生成；`-d` 过滤和分组 | JS 深入提取可用 | 9 |
+| **P2 验证 / Fuzz / 输出** | W4–W5 | 状态码验证和进度；`-s`、排序、着色；`-ff`；`-o` 语义；csv/json/html/txt；`-z 1/2/3`；JS 爆破；与上游差分脚本 | **v0.2.0** | 9 |
+| **P3 超越：准确率与规则** | W6–W7 | DOM 解析；JS 启发式；SourceMap；分类敏感规则包；端点归一化；子域名分组；Wayback 被动源 | **v0.3.0** | 10 |
+| **P4 超越：工程与体验** | W8–W9 | `-H`、`--retry`、`--verify-tls`、`--host-concurrency`、stdin、`-v`；Ctrl+C 保存；HTML 报告 v2；shell 补全；基准调优；模糊测试 | **v0.4.0** | 9 |
+| **P5 高阶可选能力** | W10–W11 | `ast`（swc）；`browser`（无头渲染）；规则包热更新 | v0.5.0 | 10 |
+| **P6 发布** | W12 | Windows/Linux/macOS 双架构、musl 静态；Docker；文档；更新提示（opt-in） | **v1.0.0** | 4 |
+
+- 合计约 56 人天（含 15% 缓冲约 64 人天），12–13 周；关键路径 P0 → P1 → P2 → P3 → P4 → P6，P5 不阻塞 v0.4。
+- 里程碑（按 12/07 开工估算）：v0.2.0 ≈ 2027-01-08，v0.3.0 ≈ 01-22，v0.4.0 ≈ 02-05，v1.0.0 ≈ 03-05（跨春节，后段顺延约 1 周）。
+
+## 目标架构
+
+```
+src/
+├── lib.rs / main.rs / cli.rs / banner.rs
+├── config.rs          # 上游兼容的 YAML 配置 + 启动校验 + 默认配置生成
+├── rules.rs           # 规则一次性编译；不兼容语法自动降级 fancy-regex
+├── urlx.rs            # URL 拼接、规范化、去重键、顶级域名、端点归一化
+├── net.rs             # reqwest 0.13（rustls）：抓取、限速、重试、响应体上限、字符集
+├── model.rs           # Link / InfoFinding / TargetResult
+├── extract/           # regex（上游兼容）· dom · js 启发式 · sourcemap · 扩展规则
+├── crawler.rs         # BFS 调度：urlSteps / jsSteps / max / risks / -d
+├── verify.rs          # 状态码 / 标题 / 长度 / 302 验证
+├── fuzz.rs            # -z 1/2/3 目录 Fuzz、jsFuzzPath 爆破
+├── passive.rs         # Wayback CDX（--passive）
+├── runner.rs          # 串起 抓取 → 验证 → Fuzz → 输出
+└── output/            # console · csv/json/txt · html 报告
+```
+
+## 验收标准
+
+- **URL 合法性**：提取结果 100% 能被 `url::Url` 解析。
+- **召回**：对离线夹具（SPA、GBK、sourcemap、带端口、相对路径），上游输出的 URL 至少 98% 出现在本项目结果中。
+- **稳定性**：Ctrl+C 后结果文件可读；恶意输入不 panic。
+- **性能目标**（P2 末用基准校准）：100 目标批量耗时不超过上游的 1/3，峰值内存低于 500 MB。
+
+## 风险与对策
+
+| 风险 | 对策 |
+|---|---|
+| 升级 reqwest / rustls 带来代理、Cookie 回归 | mock 服务 + 本地代理夹具覆盖 |
+| swc 体积大、API 变动 | feature-gated；启发式提取器作为兜底 |
+| 高召回与误报的取舍 | 默认保持高召回；`--unique` 与 `-s` 过滤 |
+| 并发对目标站点压力 | 每主机并发上限 `--host-concurrency` |
+| 范围蔓延 | 以里程碑为准入，P5 不阻塞主线 |

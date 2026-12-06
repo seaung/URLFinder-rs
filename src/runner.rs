@@ -1,0 +1,900 @@
+//! One run of the tool: the flags and the config file merged, the targets
+//! crawled one after another, the results printed or written.
+//!
+//! stdout carries results only: the report, the URL list of `--urls-only`, or
+//! the names of the files written with `-o`. The banner, the status lines and
+//! the progress bars go to stderr, so `urlfinder-rs -u example.com > out.txt`
+//! stays clean.
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::{IsTerminal, Read, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use clap::error::ErrorKind;
+use indicatif::{ProgressBar, ProgressStyle};
+use tokio::sync::watch;
+use urlfinder_rs::config::{self, Config};
+use urlfinder_rs::crawler::{CrawlOptions, CrawlProgress, Crawler, ProgressCallback};
+use urlfinder_rs::fuzz::{self, FuzzMode, FuzzOptions, Fuzzer};
+use urlfinder_rs::model::TargetResult;
+use urlfinder_rs::net::{self, ClientOptions};
+use urlfinder_rs::output::style::{Stream, Style};
+use urlfinder_rs::output::{self, Report, ReportMeta, ReportOptions};
+use urlfinder_rs::rules::Rule;
+use urlfinder_rs::urlx;
+use urlfinder_rs::verify::{
+    Limits, StatusFilter, Verifier, VerifyCallback, VerifyOptions, VerifyProgress,
+};
+
+use crate::banner;
+use crate::cli::{self, Cli};
+
+/// Exit code of a run that went through.
+pub const OK: i32 = 0;
+/// Bad parameters, an unusable config file, results that could not be written.
+pub const ERROR: i32 = 1;
+/// Stopped with Ctrl+C; what was found until then is printed all the same.
+pub const INTERRUPTED: i32 = 130;
+
+/// Between the results of `-f`, as upstream.
+const SEPARATOR: &str = "----------------------------------------";
+
+/// Run with `args` (without the program name); the value is the exit code.
+pub async fn run<I>(args: I) -> i32
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let args: Vec<OsString> = args.into_iter().collect();
+    let cli = match Cli::parse(args.iter().cloned()) {
+        Ok(cli) => cli,
+        // `-h`: the banner comes first, as upstream's does. Help is served
+        // before the flags are parsed, so `-h --no-banner` and `-h --no-color`
+        // are read off the raw arguments.
+        Err(err) if err.kind() == ErrorKind::DisplayHelp => {
+            let on = |flag: &str| args.iter().any(|a| a == flag);
+            print_banner(on("--no-banner"), on("--no-color"));
+            let _ = err.print();
+            let _ = std::io::stdout().flush();
+            return OK;
+        }
+        Err(err) => err.exit(),
+    };
+    if let Some(shell) = &cli.completion {
+        return match cli.completion(shell) {
+            Ok(script) if emit(&script) => OK,
+            Ok(_) => ERROR,
+            Err(err) => {
+                eprintln!("{err}");
+                ERROR
+            }
+        };
+    }
+    let ui = Ui::new(&cli);
+    print_banner(cli.no_banner, cli.no_color);
+    match Job::build(&cli, &ui) {
+        Ok(Some(job)) => job.execute().await,
+        Ok(None) => OK,
+        Err(code) => code,
+    }
+}
+
+/// `参数错误: ...`, exit code 1, like upstream.
+fn parameter(err: impl std::fmt::Display) -> i32 {
+    eprintln!("参数错误: {err}");
+    ERROR
+}
+
+/// The banner on stderr (`--no-banner` skips it, `--no-color` plainens it).
+fn print_banner(quiet: bool, plain: bool) {
+    if quiet {
+        return;
+    }
+    let style = if plain {
+        Style::plain()
+    } else {
+        Style::detect(Stream::Stderr)
+    };
+    eprint!("{}", banner::render(env!("CARGO_PKG_VERSION"), &style));
+}
+
+/// What a run says about itself; all of it on stderr.
+#[derive(Clone)]
+struct Ui {
+    /// Bars are wanted (`--no-progress` not given) and stderr can take them.
+    progress: bool,
+    verbose: bool,
+}
+
+impl Ui {
+    fn new(cli: &Cli) -> Ui {
+        Ui {
+            progress: !cli.no_progress && std::io::stderr().is_terminal(),
+            verbose: cli.verbose,
+        }
+    }
+
+    /// A status line, like upstream's `Spider OK`.
+    fn status(&self, text: impl std::fmt::Display) {
+        let mut err = std::io::stderr().lock();
+        let _ = writeln!(err, "{text}");
+    }
+}
+
+/// The progress indicator of one phase (crawl, validation, fuzzing), on
+/// stderr. `Start N ...` is announced either way; the bar itself only when
+/// stderr is a terminal and `--no-progress` was not given.
+#[derive(Clone)]
+struct Progress(Arc<Phase>);
+
+struct Phase {
+    ui: Ui,
+    label: &'static str,
+    announced: AtomicBool,
+    /// A spinner for the crawl, a bar of `total` steps for the other phases.
+    bar: Mutex<Option<ProgressBar>>,
+}
+
+impl Progress {
+    fn new(ui: &Ui, label: &'static str) -> Progress {
+        Progress(Arc::new(Phase {
+            ui: ui.clone(),
+            label,
+            announced: AtomicBool::new(false),
+            bar: Mutex::new(None),
+        }))
+    }
+
+    /// Callback of the crawl: a spinner counting what was found.
+    fn crawl(&self) -> ProgressCallback {
+        let phase = Arc::clone(&self.0);
+        Arc::new(move |progress| phase.on_crawl(progress))
+    }
+
+    /// Callback of the verification's and the fuzzing's requests.
+    fn steps(&self) -> VerifyCallback {
+        let phase = Arc::clone(&self.0);
+        Arc::new(move |progress| phase.on_steps(progress))
+    }
+
+    /// Announce `total` steps unless the callback did already.
+    fn announce(&self, total: usize) {
+        self.0.announce(total);
+    }
+
+    /// Remove the indicator: what follows are status lines and results.
+    fn finish(&self) {
+        if let Some(bar) = self.0.bar.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            bar.finish_and_clear();
+        }
+    }
+}
+
+impl Phase {
+    fn announce(&self, total: usize) {
+        if !self.announced.swap(true, Ordering::SeqCst) {
+            self.ui.status(format!("Start {total} {}...", self.label));
+        }
+    }
+
+    fn on_crawl(&self, progress: CrawlProgress) {
+        let mut slot = self.bar.lock().unwrap_or_else(|e| e.into_inner());
+        let bar = slot.get_or_insert_with(|| {
+            let bar = if self.ui.progress {
+                ProgressBar::new_spinner()
+            } else {
+                ProgressBar::hidden()
+            };
+            bar.set_style(bar_style("{spinner} {wide_msg}"));
+            bar.enable_steady_tick(Duration::from_millis(150));
+            bar
+        });
+        bar.set_message(format!(
+            "Spider: {} fetched, {} queued, {} links",
+            progress.done, progress.queued, progress.links
+        ));
+    }
+
+    fn on_steps(&self, progress: VerifyProgress) {
+        self.announce(progress.total);
+        let mut slot = self.bar.lock().unwrap_or_else(|e| e.into_inner());
+        let bar = slot.get_or_insert_with(|| {
+            let bar = if self.ui.progress {
+                ProgressBar::new(progress.total.max(1) as u64)
+            } else {
+                ProgressBar::hidden()
+            };
+            bar.set_style(bar_style("{wide_bar} {pos}/{len} {msg}"));
+            bar.set_message(self.label);
+            bar
+        });
+        bar.set_position(progress.done as u64);
+    }
+}
+
+/// ASCII bar characters: every Windows console can draw them.
+fn bar_style(template: &str) -> ProgressStyle {
+    ProgressStyle::with_template(template)
+        .unwrap_or_else(|_| ProgressStyle::default_bar())
+        .progress_chars("=>-")
+}
+
+/// Where the targets come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    /// `-u`
+    One,
+    /// `-f`: one result per line, separated by a rule.
+    Separate,
+    /// `-ff`: every line is one result.
+    Merged,
+}
+
+/// A run ready to go: everything the targets share.
+struct Job {
+    client: net::Client,
+    crawler: Crawler,
+    /// `-m`
+    mode: u8,
+    concurrency: usize,
+    host_concurrency: usize,
+    /// `risks` of the config, for `-m 3`.
+    risks: Vec<String>,
+    /// `jsFuzzPath` of the config, for the `-s` step.
+    js_fuzz_path: Vec<String>,
+    /// `-s`
+    status: Option<StatusFilter>,
+    /// `-z`
+    fuzz: Option<FuzzMode>,
+    /// `-d`: the pattern and the compiled rule.
+    only: Option<(String, Rule)>,
+    /// `-o`
+    output: Option<String>,
+    urls_only: bool,
+    tool: String,
+    targets: Vec<String>,
+    layout: Layout,
+    ui: Ui,
+    out_style: Style,
+    /// Targets that could not be scanned, reports that could not be written.
+    failures: usize,
+}
+
+impl Job {
+    /// Merge the flags with the config file and read the targets. `Ok(None)`
+    /// ends the run with exit code 0 before anything is scanned (`-i` without
+    /// a config file); `Err(code)` comes with the message already printed.
+    fn build(cli: &Cli, ui: &Ui) -> Result<Option<Job>, i32> {
+        let config = match load_config(cli.config.as_deref())? {
+            Some(config) => config,
+            None => return Ok(None),
+        };
+        for notice in &config.notices {
+            eprintln!("配置提示: {notice}");
+        }
+        if ui.verbose {
+            eprintln!("配置来源: {}", config.source_name());
+        }
+        if cli.url.is_none() && cli.file.is_none() && cli.merged_file.is_none() {
+            eprintln!("至少使用 -u -f -ff 指定一个url");
+            return Err(ERROR);
+        }
+
+        // An explicit flag beats the config file, which beats the defaults.
+        let thread = cli.threads.unwrap_or(config.thread as i64);
+        let timeout = cli.timeout.unwrap_or(config.timeout as i64);
+        let max = cli
+            .max
+            .unwrap_or(i64::try_from(config.max).unwrap_or(i64::MAX));
+        let host_concurrency = cli.host_concurrency.unwrap_or(thread);
+        if let Err(err) = cli::validate_runtime(thread, timeout, max, cli.mode, cli.fuzz) {
+            return Err(parameter(err));
+        }
+        if host_concurrency < 1 {
+            return Err(parameter("host-concurrency must be greater than 0"));
+        }
+        if cli.max_body == 0 {
+            return Err(parameter("--max-body must be greater than 0"));
+        }
+        let status = cli.status_filter().map_err(|e| parameter(&e))?;
+        let fuzz = FuzzMode::parse(cli.fuzz).map_err(|e| parameter(&e))?;
+        if !fuzz.is_off() && status.is_none() {
+            return Err(parameter("-z 需要与 -s 一起使用"));
+        }
+        let only = cli.domain_rule().map_err(|e| parameter(&e))?;
+        let base = match cli.base_url.as_deref().map(str::trim) {
+            Some(b) if !b.is_empty() => Some(b.to_string()),
+            _ => None,
+        };
+        if base
+            .as_deref()
+            .is_some_and(|b| urlx::normalize(b).is_none())
+        {
+            return Err(parameter(
+                "-b baseurl 需要是完整的 URL, 如 https://example.com/app/",
+            ));
+        }
+        let headers = cli.headers(&config.headers).map_err(|e| parameter(&e))?;
+
+        let proxy = cli
+            .proxy
+            .clone()
+            .filter(|p| !p.trim().is_empty())
+            .or_else(|| (!config.proxy.is_empty()).then(|| config.proxy.clone()));
+        let client = net::Client::new(ClientOptions {
+            timeout: Duration::from_secs(timeout as u64),
+            proxy: proxy.clone(),
+            verify_tls: cli.verify_tls,
+            retries: cli.retry,
+            max_body: cli.max_body.saturating_mul(1024 * 1024),
+            headers,
+            pool_idle_per_host: thread as usize,
+            ..ClientOptions::default()
+        })
+        .map_err(|err| {
+            let hint = if proxy.is_some() {
+                " (请检查 -x 代理地址)"
+            } else {
+                ""
+            };
+            eprintln!("HTTP 客户端初始化失败: {err:#}{hint}");
+            ERROR
+        })?;
+
+        let (targets, layout) = read_targets(cli)?;
+        if targets.is_empty() {
+            eprintln!("目标列表为空");
+            return Err(ERROR);
+        }
+
+        let mode = cli.mode as u8;
+        let crawler = Crawler::new(
+            client.clone(),
+            Arc::new(config.rules),
+            CrawlOptions {
+                mode,
+                url_steps: config.url_steps as u8,
+                js_steps: config.js_steps as u8,
+                max: max as usize,
+                base,
+                only: only.as_ref().map(|(pattern, _)| pattern.clone()),
+                risks: config.risks.clone(),
+                map_sources: cli.map_sources,
+                concurrency: thread as usize,
+                host_concurrency: host_concurrency as usize,
+            },
+            !cli.no_extra_rules,
+        )
+        .map_err(parameter)?;
+
+        Ok(Some(Job {
+            client,
+            crawler,
+            mode,
+            concurrency: thread as usize,
+            host_concurrency: host_concurrency as usize,
+            risks: config.risks,
+            js_fuzz_path: config.js_fuzz_path,
+            status,
+            fuzz: (!fuzz.is_off()).then_some(fuzz),
+            only,
+            output: cli
+                .output
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            urls_only: cli.urls_only,
+            tool: format!("URLFinder-rs {}", env!("CARGO_PKG_VERSION")),
+            targets,
+            layout,
+            ui: ui.clone(),
+            out_style: if cli.no_color {
+                Style::plain()
+            } else {
+                Style::detect(Stream::Stdout)
+            },
+            failures: 0,
+        }))
+    }
+
+    async fn execute(mut self) -> i32 {
+        // The first Ctrl+C ends the run gracefully, a second one ends it now.
+        let (stop_tx, mut stop) = watch::channel(false);
+        tokio::spawn(async move {
+            let pressed = tokio::signal::ctrl_c().await.is_ok();
+            if pressed && stop_tx.send(true).is_ok() && tokio::signal::ctrl_c().await.is_ok() {
+                crate::console::restore();
+                std::process::exit(INTERRUPTED);
+            }
+        });
+
+        if self.layout == Layout::Merged {
+            let seeds = self.seeds().await;
+            if !seeds.is_empty() {
+                let result = self.scan(seeds[0].as_str(), &seeds, &mut stop).await;
+                self.report(&result);
+            }
+        } else {
+            for index in 0..self.targets.len() {
+                if *stop.borrow() {
+                    break;
+                }
+                let input = self.targets[index].clone();
+                match net::normalize_target(&self.client, &input).await {
+                    Ok(target) => {
+                        self.ui.status(format!("Target URL: {target}"));
+                        let result = self
+                            .scan(&target, std::slice::from_ref(&target), &mut stop)
+                            .await;
+                        // No stdout left (`| head`): nothing more to show.
+                        if !self.report(&result) {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        self.ui.status(format!("目标 {input}: {err}"));
+                        self.failures += 1;
+                    }
+                }
+                if self.layout == Layout::Separate && !emit(&format!("{SEPARATOR}\n")) {
+                    break;
+                }
+            }
+        }
+        if *stop.borrow() {
+            INTERRUPTED
+        } else if self.failures > 0 {
+            ERROR
+        } else {
+            OK
+        }
+    }
+
+    /// `-ff`: the targets with their protocol found, each announced.
+    async fn seeds(&mut self) -> Vec<String> {
+        let mut seeds = Vec::new();
+        for input in self.targets.clone() {
+            match net::normalize_target(&self.client, &input).await {
+                Ok(target) => {
+                    self.ui.status(format!("Target URL: {target}"));
+                    seeds.push(target);
+                }
+                Err(err) => {
+                    self.ui.status(format!("目标 {input}: {err}"));
+                    self.failures += 1;
+                }
+            }
+        }
+        seeds
+    }
+
+    /// Crawl `seeds` into one result; with `-s` the links are verified, with
+    /// `-z` the directories fuzzed afterwards.
+    async fn scan(
+        &self,
+        target: &str,
+        seeds: &[String],
+        stop: &mut watch::Receiver<bool>,
+    ) -> TargetResult {
+        let progress = Progress::new(&self.ui, "Spider");
+        let crawler = self.crawler.clone().with_progress(progress.crawl());
+        let mut result = crawler.crawl(target, seeds, stop).await;
+        progress.finish();
+        let detail = if self.ui.verbose {
+            format!(" ({} documents, {} failed)", result.crawled, result.errors)
+        } else {
+            String::new()
+        };
+        self.ui.status(format!("Spider OK{detail}"));
+        if result.interrupted || *stop.borrow() {
+            return result;
+        }
+
+        let Some(filter) = &self.status else {
+            return result;
+        };
+        // Script directories are probe targets as well: they get a status
+        // like every other link.
+        fuzz::add_script_candidates(&mut result, &self.js_fuzz_path);
+        let progress = Progress::new(&self.ui, "Validate");
+        let limits = Limits {
+            concurrency: self.concurrency,
+            host_concurrency: self.host_concurrency,
+        };
+        Verifier::new(
+            &self.client,
+            VerifyOptions {
+                filter: filter.clone(),
+                mode: self.mode,
+                risks: self.risks.clone(),
+                concurrency: limits.concurrency,
+                host_concurrency: limits.host_concurrency,
+            },
+        )
+        .with_progress(progress.steps())
+        .run(&mut result, stop)
+        .await;
+        progress.finish();
+        progress.announce(0);
+        self.ui.status("Validate OK");
+        if result.interrupted || *stop.borrow() {
+            return result;
+        }
+
+        if let Some(mode) = self.fuzz {
+            let progress = Progress::new(&self.ui, "Fuzz");
+            let opts = FuzzOptions {
+                mode,
+                filter: filter.clone(),
+                crawl_mode: self.mode,
+                risks: self.risks.clone(),
+                only: self.crawler.options().only.clone(),
+                limits,
+            };
+            match Fuzzer::new(&self.client, opts) {
+                Ok(fuzzer) => {
+                    let fuzzed = fuzzer
+                        .with_progress(progress.steps())
+                        .run(&mut result, target, stop)
+                        .await;
+                    progress.finish();
+                    progress.announce(0);
+                    self.ui.status("Fuzz OK");
+                    if fuzzed.truncated {
+                        self.ui.status(format!(
+                            "注: fuzz 候选超过 {} 个, 已截断",
+                            fuzz::MAX_CANDIDATES
+                        ));
+                    }
+                }
+                Err(err) => self.ui.status(format!("跳过 fuzz: {err}")),
+            }
+        }
+        result
+    }
+
+    /// Print the result, or write it with `-o`. `false`: stdout is gone.
+    fn report(&mut self, result: &TargetResult) -> bool {
+        if result.is_empty() {
+            self.ui.status("未获取到数据");
+            return true;
+        }
+        let only = self
+            .only
+            .as_ref()
+            .map(|(pattern, rule)| (pattern.as_str(), rule));
+        let report = Report::build(
+            result,
+            ReportOptions {
+                verified: self.status.is_some(),
+                fuzzed: self.fuzz.is_some(),
+                only,
+            },
+        );
+        match self.output.as_deref() {
+            Some(o) if !self.urls_only => {
+                let generated = output::utc_now();
+                let meta = ReportMeta {
+                    target: &result.target,
+                    tool: &self.tool,
+                    generated: &generated,
+                };
+                let site =
+                    urlx::host_with_port(&result.target).unwrap_or_else(|| result.host.clone());
+                self.failures += write_files(&report, &meta, o, &site);
+                true
+            }
+            _ => {
+                let text = output::render_console(&report, &self.out_style, self.urls_only);
+                emit(&text)
+            }
+        }
+    }
+}
+
+/// The config file of `-i`, if any. `Ok(None)`: the file was missing, the
+/// default one was written and the run is over (exit code 0).
+fn load_config(path: Option<&Path>) -> Result<Option<Config>, i32> {
+    let Some(path) = path else {
+        return Ok(Some(Config::builtin()));
+    };
+    if path.exists() {
+        return Config::load(path).map(Some).map_err(|err| {
+            eprintln!("配置文件错误: {err:#}");
+            ERROR
+        });
+    }
+    // `-i` without a file: write the default config, as upstream, and stop.
+    match fs::write(path, config::default_yaml()) {
+        Ok(()) => {
+            eprintln!("未找到配置文件, 已创建默认配置: {}", path.display());
+            Ok(None)
+        }
+        Err(err) => {
+            eprintln!("创建配置文件 {} 失败: {err}", path.display());
+            Err(ERROR)
+        }
+    }
+}
+
+/// What to scan: `-f` first, then `-ff`, then `-u`, in the order upstream
+/// picks them.
+fn read_targets(cli: &Cli) -> Result<(Vec<String>, Layout), i32> {
+    let (file, layout) = match (&cli.file, &cli.merged_file) {
+        (Some(file), _) => (file, Layout::Separate),
+        (None, Some(file)) => (file, Layout::Merged),
+        (None, None) => return Ok((vec![cli.url.clone().unwrap_or_default()], Layout::One)),
+    };
+    if cli.url.is_some() {
+        eprintln!(
+            "同时指定了 -u 与 {}: 只扫描文件",
+            if layout == Layout::Merged {
+                "-ff"
+            } else {
+                "-f"
+            }
+        );
+    }
+    let bytes = if file == Path::new("-") {
+        let mut bytes = Vec::new();
+        if std::io::stdin().lock().read_to_end(&mut bytes).is_err() {
+            eprintln!("无法读取标准输入");
+            return Err(ERROR);
+        }
+        bytes
+    } else {
+        match fs::read(file) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                eprintln!("无法读取目标文件 {}: {err}", file.display());
+                return Err(ERROR);
+            }
+        }
+    };
+    // Decoded leniently: an ASCII URL list in a GBK file still works.
+    Ok((lines_of(&String::from_utf8_lossy(&bytes)), layout))
+}
+
+/// The targets of a file: one per line, trimmed, empty lines skipped
+/// (upstream also drops lines shorter than six characters).
+fn lines_of(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Results to stdout. `false`: stdout is gone (`| head`), nothing more to print.
+fn emit(text: &str) -> bool {
+    let mut out = std::io::stdout().lock();
+    out.write_all(text.as_bytes())
+        .and_then(|_| out.flush())
+        .is_ok()
+}
+
+/// `-o`: write the report in every destination format and name each file on
+/// stdout, as upstream; the count of files that could not be written.
+fn write_files(report: &Report, meta: &ReportMeta, o: &str, site: &str) -> usize {
+    let mut failed = 0;
+    for (format, path) in output::destinations(o, site) {
+        if let Err(err) = write(&path, &format.render(report, meta)) {
+            eprintln!("写入 {} 失败: {err}", path.display());
+            failed += 1;
+            continue;
+        }
+        let js = report.js.len() + report.js_other.len();
+        let urls = report.url.len() + report.url_other.len();
+        emit(&format!("{js}JS + {urls}URL --> {}\n", path.display()));
+    }
+    failed
+}
+
+/// One report file, its directories created.
+fn write(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(path, text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use urlfinder_rs::model::{InfoHit, InfoRecord, Link, LinkKind};
+    use urlfinder_rs::output::Format;
+
+    fn build(args: &[&str]) -> Result<Option<Job>, i32> {
+        let cli = Cli::parse(args.iter().map(OsString::from)).unwrap();
+        Job::build(&cli, &Ui::new(&cli))
+    }
+
+    /// The exit code of a run built from `args`.
+    fn code(args: &[&str]) -> i32 {
+        build(args).err().unwrap_or(OK)
+    }
+
+    #[test]
+    fn lines_of_a_target_file() {
+        assert_eq!(
+            lines_of(" a.com\r\n\n  https://b.com/x  \n\n"),
+            ["a.com", "https://b.com/x"]
+        );
+        assert_eq!(lines_of(" \n\n"), Vec::<String>::new());
+        assert_eq!(lines_of("a.com"), ["a.com"]);
+    }
+
+    #[test]
+    fn bad_parameters_stop_before_scanning() {
+        assert_eq!(code(&[]), ERROR);
+        assert_eq!(code(&["-t", "0", "-u", "https://a.com"]), ERROR);
+        assert_eq!(code(&["-u", "https://a.com", "-m", "4"]), ERROR);
+        assert_eq!(code(&["-u", "https://a.com", "-z", "9"]), ERROR);
+        assert_eq!(code(&["-u", "https://a.com", "-z", "1"]), ERROR);
+        assert_eq!(code(&["-u", "https://a.com", "-s", "nope"]), ERROR);
+        assert_eq!(code(&["-u", "https://a.com", "-d", "("]), ERROR);
+        assert_eq!(code(&["-u", "https://a.com", "-b", "example.com"]), ERROR);
+        assert_eq!(code(&["-u", "https://a.com", "-H", "broken"]), ERROR);
+        assert_eq!(code(&["-u", "https://a.com", "--max-body", "0"]), ERROR);
+        assert_eq!(
+            code(&["-u", "https://a.com", "--host-concurrency", "0"]),
+            ERROR
+        );
+        // A file that cannot be read.
+        assert_eq!(code(&["-f", "no-such-dir/no-such-file.txt"]), ERROR);
+        // Sound arguments build a run.
+        assert_eq!(code(&["-u", "https://a.com", "-s", "all", "-z", "1"]), OK);
+    }
+
+    #[test]
+    fn flags_merge_over_the_config() {
+        let job = build(&[
+            "-u",
+            "https://a.com",
+            "-z",
+            "2",
+            "-s",
+            "200",
+            "-t",
+            "7",
+            "-d",
+            "a\\.com",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(job.mode, 1);
+        assert_eq!((job.concurrency, job.host_concurrency), (7, 7));
+        assert_eq!(job.status, Some(StatusFilter::Codes(vec![200])));
+        assert_eq!(job.fuzz, Some(FuzzMode::Combine));
+        assert_eq!(job.only.as_ref().map(|(p, _)| p.as_str()), Some("a\\.com"));
+        assert_eq!(job.crawler.options().max, config::DEFAULT_MAX);
+
+        // The built-in values where nothing was said.
+        let job = build(&["-u", "https://a.com"]).unwrap().unwrap();
+        assert_eq!((job.concurrency, job.host_concurrency), (50, 50));
+        assert_eq!(
+            (
+                job.crawler.options().url_steps,
+                job.crawler.options().js_steps
+            ),
+            (1, 3)
+        );
+        assert!(job.status.is_none() && job.fuzz.is_none() && job.only.is_none());
+        assert_eq!(job.layout, Layout::One);
+    }
+
+    #[test]
+    fn targets_in_the_upstream_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("targets.txt");
+        fs::write(&file, "https://a.com\nb.com\n\n").unwrap();
+        let file = file.to_str().unwrap();
+        // `-f` beats `-u`.
+        let job = build(&["-f", file, "-u", "https://ignored.com"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.targets, ["https://a.com", "b.com"]);
+        assert_eq!(job.layout, Layout::Separate);
+        let job = build(&["-ff", file]).unwrap().unwrap();
+        assert_eq!(job.layout, Layout::Merged);
+        // An empty file is not a run.
+        fs::write(file, " \n\n").unwrap();
+        assert_eq!(code(&["-f", file]), ERROR);
+    }
+
+    #[test]
+    fn missing_config_is_created_and_ends_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let args = ["-i", path.to_str().unwrap(), "-u", "https://a.com"];
+        assert!(matches!(build(&args), Ok(None)));
+        assert!(Config::load(&path).is_ok());
+        // A second run loads it.
+        assert!(build(&args).unwrap().is_some());
+    }
+
+    fn report() -> Report {
+        let mut result = TargetResult::new("http://example.com/", "example.com");
+        let mut link = Link::new(
+            "http://example.com/".to_string(),
+            "http://example.com/".to_string(),
+            LinkKind::Url,
+            "http://example.com/",
+        );
+        link.record_response(200, None, 10, None);
+        result.links.push(link);
+        result.infos.push(InfoRecord {
+            source: "http://example.com/".to_string(),
+            hits: vec![InfoHit {
+                category: "Email".into(),
+                value: "a@b.io".into(),
+            }],
+        });
+        Report::build(
+            &result,
+            ReportOptions {
+                verified: true,
+                fuzzed: false,
+                only: None,
+            },
+        )
+    }
+
+    #[test]
+    fn o_names_a_file_or_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = ReportMeta {
+            target: "http://example.com/",
+            tool: "URLFinder-rs test",
+            generated: "2026-01-01 00:00:00 UTC",
+        };
+
+        // A file name: that file alone.
+        let file = dir.path().join("report.json");
+        assert_eq!(
+            write_files(&report(), &meta, file.to_str().unwrap(), "example.com"),
+            0
+        );
+        assert!(fs::read_to_string(&file)
+            .unwrap()
+            .starts_with("{\"domain\":"));
+
+        // Anything else is a directory holding every format.
+        let out = dir.path().join("out");
+        assert_eq!(
+            write_files(&report(), &meta, out.to_str().unwrap(), "example.com"),
+            0
+        );
+        for format in [Format::Json, Format::Csv, Format::Html, Format::Txt] {
+            let path = out
+                .join("example.com")
+                .join(format!("example.com.{}", format.extension()));
+            assert!(
+                !fs::read_to_string(&path).unwrap().is_empty(),
+                "{}",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn unwritable_output_is_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        // A file where a directory is needed: all four formats fail.
+        let blocked = dir.path().join("file.txt");
+        fs::write(&blocked, "x").unwrap();
+        let out = blocked.join("out");
+        let meta = ReportMeta {
+            target: "http://example.com/",
+            tool: "URLFinder-rs test",
+            generated: "",
+        };
+        assert_eq!(
+            write_files(&report(), &meta, out.to_str().unwrap(), "example.com"),
+            4
+        );
+        assert_eq!(fs::read_to_string(&blocked).unwrap(), "x");
+    }
+}

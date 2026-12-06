@@ -1,0 +1,453 @@
+//! The binary end to end, against a local server: what goes to stdout, what
+//! to stderr, the files of `-o`, and the exit codes.
+
+use std::io::Write as _;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const BIN: &str = env!("CARGO_BIN_EXE_urlfinder-rs");
+
+/// The home page: links, a script, a quoted address (upstream's info rules
+/// want the quotes), and one link leaving the site (only ever listed: the
+/// page behind it is never fetched).
+const PAGE: &str = r#"<html><head><title>Home &amp; Garden</title><script src="/static/app.js"></script></head>
+<body><a href="/about">About</a><a href="https://other.io/x">Other</a><script>var contact = "dev@example.com";</script></body></html>"#;
+
+/// A page that stays on the site, for the modes that request every link.
+const APP_PAGE: &str = r#"<html><head><title>App</title><script src="/static/app.js"></script></head>
+<body><a href="/about">About</a></body></html>"#;
+
+const APP_JS: &str = r#"fetch("/api/users"); var config = { url: "/api/config.json" };"#;
+
+/// A site with a home page, an app page, a script and an about page;
+/// everything else is a 404.
+async fn site() -> MockServer {
+    let server = MockServer::start().await;
+    for (route, body, kind) in [
+        ("/", PAGE, "text/html; charset=utf-8"),
+        ("/app", APP_PAGE, "text/html; charset=utf-8"),
+        ("/static/app.js", APP_JS, "application/javascript"),
+        (
+            "/about",
+            "<html><body><a href='/'>Home</a></body></html>",
+            "text/html",
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(body)
+                    .insert_header("content-type", kind),
+            )
+            .mount(&server)
+            .await;
+    }
+    server
+}
+
+/// The port of `server` (wiremock names it in the URI only).
+fn port(server: &MockServer) -> u16 {
+    server
+        .uri()
+        .rsplit(':')
+        .next()
+        .and_then(|p| p.parse().ok())
+        .expect("the URI ends with the port")
+}
+
+/// Run the tool. The blocking call needs a worker to spare, hence the
+/// multi-thread runtime of every test.
+fn run(args: &[&str]) -> Output {
+    Command::new(BIN)
+        .args(args)
+        .output()
+        .expect("the binary runs")
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn report_on_stdout_status_on_stderr() {
+    let server = site().await;
+    let url = format!("{}/", server.uri());
+    let out = run(&["-u", &url, "--no-banner"]);
+    assert_eq!(out.status.code(), Some(0));
+    let (out, err) = (stdout(&out), stderr(&out));
+    // The report: the page's links and the address it contains.
+    for expected in [
+        "URL to 127.0.0.1",
+        "/static/app.js",
+        "/about",
+        "https://other.io/x",
+        "dev@example.com",
+    ] {
+        assert!(out.contains(expected), "stdout lacks {expected:?}:\n{out}");
+    }
+    // Without `-s` nothing is verified: no status column.
+    assert!(!out.contains("Status:"), "{out}");
+    // The chatter stays off stdout, and so does every colour code.
+    assert!(
+        err.contains("Target URL: ") && err.contains("Spider OK"),
+        "{err}"
+    );
+    assert!(
+        !out.contains("Spider OK") && !out.contains("Target URL"),
+        "{out}"
+    );
+    assert!(!out.contains('\x1b') && !err.contains('\x1b'), "{out}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verified_report_and_url_list() {
+    let server = site().await;
+    let url = format!("{}/app", server.uri());
+    let out = stdout(&run(&["-u", &url, "-s", "all", "--no-banner"]));
+    assert!(
+        out.contains("/about") && out.contains("Status: 200"),
+        "{out}"
+    );
+    // The script directory and the root are probed with the default names;
+    // what is missing is labelled 404, not dropped.
+    assert!(out.contains("Status: 404"), "{out}");
+
+    let urls = stdout(&run(&[
+        "-u",
+        &url,
+        "-s",
+        "all",
+        "--urls-only",
+        "--no-banner",
+    ]));
+    let lines: Vec<&str> = urls.lines().collect();
+    assert!(lines.iter().any(|l| l.ends_with("/about")), "{urls}");
+    assert!(lines.iter().all(|l| l.starts_with("http://")), "{urls}");
+    // Only what answers 200 is kept.
+    let ok = stdout(&run(&[
+        "-u",
+        &url,
+        "-s",
+        "200",
+        "--urls-only",
+        "--no-banner",
+    ]));
+    assert!(ok.contains("/about") && !ok.contains("Status: 404"), "{ok}");
+    assert!(
+        ok.lines()
+            .all(|l| l.ends_with("/about") || l.ends_with("/app") || l.ends_with("app.js")),
+        "{ok}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn thorough_mode_reads_the_script() {
+    let server = site().await;
+    let url = format!("{}/app", server.uri());
+    // Mode 2 follows one level of links and three of scripts.
+    let out = run(&["-u", &url, "-m", "2", "--no-banner"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let out = stdout(&out);
+    assert!(
+        out.contains("/api/users") && out.contains("/api/config.json"),
+        "{out}"
+    );
+    // `-max` cuts the list and says so.
+    let out = stdout(&run(&["-u", &url, "-m", "2", "-max", "3", "--no-banner"]));
+    assert!(out.contains("达到 -max 上限"), "{out}");
+    // Upstream's spellings of the multi-letter flags keep working.
+    let out = run(&[
+        "-u",
+        &url,
+        "-m",
+        "2",
+        "-time",
+        "10",
+        "-t",
+        "3",
+        "--no-banner",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn o_writes_files_and_names_them() {
+    let server = site().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let url = format!("{}/", server.uri());
+    let host = format!("127.0.0.1：{}", port(&server));
+
+    // A directory: every format under `<o>/<site>/`.
+    let o = root.join("out");
+    let out = run(&["-u", &url, "-o", o.to_str().unwrap(), "--no-banner"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let printed = stdout(&out);
+    assert!(
+        printed.contains("URL --> ") && !printed.contains("JS to"),
+        "{printed}"
+    );
+    for ext in ["json", "csv", "html", "txt"] {
+        let file = o.join(&host).join(format!("{host}.{ext}"));
+        let text =
+            std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+        assert!(text.contains("/about"), "{ext}: {text}");
+    }
+    let json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(o.join(&host).join(format!("{host}.json"))).unwrap(),
+    )
+    .unwrap();
+    let keys: Vec<&str> = json
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        ["domain", "fuzz", "info", "js", "jsOther", "url", "urlOther"]
+    );
+    assert_eq!(json["fuzz"], serde_json::Value::Null);
+    let html = std::fs::read_to_string(o.join(&host).join(format!("{host}.html"))).unwrap();
+    assert!(
+        html.contains("URLFinder Report") && html.contains("/about"),
+        "{html}"
+    );
+
+    // A file name: that format alone.
+    let file = root.join("report.json");
+    let out = run(&["-u", &url, "-o", file.to_str().unwrap(), "--no-banner"]);
+    assert_eq!(stdout(&out).lines().count(), 1, "{}", stdout(&out));
+    assert!(
+        std::fs::read_to_string(&file)
+            .unwrap()
+            .starts_with("{\"domain\":"),
+        "{}",
+        std::fs::read_to_string(&file).unwrap()
+    );
+    assert!(!root.join("report.csv").exists());
+
+    // `--urls-only` ignores `-o`.
+    let out = run(&[
+        "-u",
+        &url,
+        "--urls-only",
+        "-o",
+        file.to_str().unwrap(),
+        "--no-banner",
+    ]);
+    let listed = stdout(&out);
+    assert_eq!(listed.lines().count(), 3, "{listed}");
+    assert!(listed.lines().all(|l| l.starts_with("http")), "{listed}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_report_per_line_and_one_for_all() {
+    let server = site().await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("targets.txt");
+    let url = format!("{}/", server.uri());
+    std::fs::write(&file, format!("{url}\n\n{url}about\n")).unwrap();
+    let file = file.to_str().unwrap();
+
+    // `-f`: a report per target, a rule behind each, as upstream.
+    let out = run(&["-f", file, "--no-banner"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let (printed, err) = (stdout(&out), stderr(&out));
+    assert_eq!(printed.matches("URL to 127.0.0.1").count(), 2, "{printed}");
+    assert_eq!(printed.matches(&"-".repeat(40)).count(), 2, "{printed}");
+    assert!(printed.trim_end().ends_with(&"-".repeat(40)), "{printed}");
+    assert_eq!(err.matches("Target URL:").count(), 2, "{err}");
+
+    // `-ff`: every target is one result.
+    let out = run(&["-ff", file, "--no-banner"]);
+    let (printed, err) = (stdout(&out), stderr(&out));
+    assert_eq!(printed.matches("URL to 127.0.0.1").count(), 1, "{printed}");
+    assert!(!printed.contains(&"-".repeat(40)), "{printed}");
+    assert_eq!(err.matches("Target URL:").count(), 2, "{err}");
+
+    // Targets from stdin.
+    let mut child = Command::new(BIN)
+        .args(["-f", "-", "--no-banner"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{url}\n").as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("/about"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_found_and_unreachable_targets() {
+    // An empty page: the report says so on stderr, stdout stays empty.
+    let server = MockServer::start().await;
+    let out = run(&["-u", &format!("{}/", server.uri()), "--no-banner"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(stdout(&out).is_empty(), "{}", stdout(&out));
+    assert!(stderr(&out).contains("未获取到数据"), "{}", stderr(&out));
+
+    // A port nothing listens on: the protocol cannot be told (exit code 1).
+    // The OS picks the number by handing out a listener, which is closed again.
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let out = run(&["-u", &format!("127.0.0.1:{port}"), "--no-banner"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("无法识别协议"), "{}", stderr(&out));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exit_codes_and_messages() {
+    let out = run(&["--no-banner"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("至少使用 -u -f -ff 指定一个url"),
+        "{}",
+        stderr(&out)
+    );
+
+    for (args, message) in [
+        (
+            &["-u", "https://a.com", "-t", "0"][..],
+            "参数错误: thread must be greater than 0",
+        ),
+        (
+            &["-u", "https://a.com", "-z", "1"],
+            "参数错误: -z 需要与 -s 一起使用",
+        ),
+        (&["-u", "https://a.com", "-d", "("], "参数错误: -d 正则错误"),
+        (
+            &["-u", "https://a.com", "-s", "x"],
+            "参数错误: -s 状态码无效",
+        ),
+    ] {
+        let out = run(&[args, &["--no-banner"]].concat());
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(stderr(&out).contains(message), "{args:?}: {}", stderr(&out));
+    }
+
+    // Clap's own exit code for an unknown flag, and no banner before errors.
+    let out = run(&["-q"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!stderr(&out).contains("Github:"), "{}", stderr(&out));
+
+    // A broken config file.
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.yaml");
+    std::fs::write(&config, "thread: [broken").unwrap();
+    let out = run(&[
+        "-u",
+        "https://a.com",
+        "-i",
+        config.to_str().unwrap(),
+        "--no-banner",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("配置文件错误"), "{}", stderr(&out));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn help_banner_and_completion() {
+    for help in ["-h", "--help", "-help", "help"] {
+        let out = run(&[help]);
+        assert_eq!(out.status.code(), Some(0), "{help}");
+        let printed = stdout(&out);
+        for flag in [
+            "-u, --url <URL>",
+            "-ff <FILE>",
+            "--max <N>",
+            "--timeout",
+            "--urls-only",
+        ] {
+            assert!(printed.contains(flag), "{help} lacks {flag:?}");
+        }
+        // The banner comes first, on stderr.
+        assert!(stderr(&out).contains("Github:"), "{help}");
+        assert!(!printed.contains("Github:"), "{help}");
+    }
+    // Opt-out of the banner.
+    let out = run(&["-h", "--no-banner"]);
+    assert!(!stderr(&out).contains("Github:"));
+    // Completion scripts, and the version.
+    assert!(stdout(&run(&["--completion", "bash"])).contains("urlfinder-rs"));
+    assert_eq!(
+        stdout(&run(&["--version"])),
+        format!("urlfinder-rs {}\n", env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn i_creates_or_loads_the_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.yaml");
+    let config = config.to_str().unwrap();
+
+    // Missing: the default one is written and nothing is scanned.
+    let out = run(&["-i", config, "-u", "https://a.com", "--no-banner"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stderr(&out).contains("已创建默认配置"), "{}", stderr(&out));
+    assert!(Path::new(config).is_file());
+
+    // Present: an explicit flag still beats the file.
+    let text = std::fs::read_to_string(config)
+        .unwrap()
+        .replace("thread: 50", "thread: 7");
+    std::fs::write(config, text).unwrap();
+    let out = run(&[
+        "-i",
+        config,
+        "-t",
+        "0",
+        "-u",
+        "https://a.com",
+        "--no-banner",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("thread must be greater than 0"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn headers_of_the_flags_are_sent() {
+    let server = MockServer::start().await;
+    let url = format!("{}/", server.uri());
+    let out = run(&[
+        "-u",
+        &url,
+        "-a",
+        "cli-ua",
+        "-H",
+        "X-Token: abc",
+        "--no-banner",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let requests = server.received_requests().await.unwrap_or_default();
+    let first = requests.first().expect("the page was requested");
+    let header = |name: &str| {
+        first
+            .headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
+    assert_eq!(header("user-agent").as_deref(), Some("cli-ua"));
+    assert_eq!(header("x-token").as_deref(), Some("abc"));
+}
