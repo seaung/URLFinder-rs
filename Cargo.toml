@@ -9,6 +9,7 @@ readme = "README.md"
 repository = "https://github.com/seaung/URLFinder-rs"
 keywords = ["url", "crawler", "reconnaissance", "security", "cli"]
 categories = ["command-line-utilities"]
+license = "MIT"
 
 # 库（urlfinder_rs）+ 可执行文件（urlfinder-rs），均由 cargo 自动发现。
 

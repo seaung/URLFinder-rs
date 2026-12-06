@@ -210,6 +210,6 @@ cargo fmt --all -- --check
 
 开发计划见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
-## 致谢
+## 许可
 
-默认规则、输出格式与命令行语义来自 [pingc0y/URLFinder](https://github.com/pingc0y/URLFinder)（MIT License）。
+[MIT License](LICENSE)。默认规则、输出格式与命令行语义来自 [pingc0y/URLFinder](https://github.com/pingc0y/URLFinder)（同样以 MIT 许可发布），许可证文件保留了它的版权声明。
