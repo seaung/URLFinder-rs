@@ -776,3 +776,99 @@ async fn passive_adds_what_the_archive_holds() {
         stderr(&out)
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unique_keeps_one_link_per_endpoint() {
+    // Seven links, four endpoints: the parameter order, a tracker and an
+    // anchor do not make an endpoint of their own.
+    const PAGE: &str = r#"<html><body>
+<a href="/api?b=2&amp;a=1">A</a><a href="/api?a=1&amp;b=2">B</a>
+<a href="/x?utm_source=news">X</a><a href="/x">X</a>
+<a href="/page#top">T</a><a href="/page">P</a>
+<a href="/#/login">L</a></body></html>"#;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(PAGE)
+                .insert_header("content-type", "text/html; charset=utf-8"),
+        )
+        .mount(&server)
+        .await;
+    let base = server.uri();
+
+    // As found.
+    let out = run(&["-u", &base, "--no-banner"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let report = stdout(&out);
+    for expected in [
+        "/api?b=2&a=1",
+        "/api?a=1&b=2",
+        "/x?utm_source=news",
+        "/x",
+        "/page#top",
+        "/page",
+        "/#/login",
+    ] {
+        assert!(
+            report.contains(expected),
+            "stdout lacks {expected:?}:\n{report}"
+        );
+    }
+    assert!(!stderr(&out).contains("Unique"), "{}", stderr(&out));
+
+    // One per endpoint: the first found on a tie, the shortest writing
+    // otherwise, in the order found.
+    let out = run(&["-u", &base, "--unique", "--no-banner"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let (report, err) = (stdout(&out), stderr(&out));
+    assert!(err.contains("Unique OK (7 -> 4, 合并 3)"), "{err}");
+    for expected in ["/api?b=2&a=1", "/x", "/page", "/#/login"] {
+        assert!(
+            report.contains(expected),
+            "stdout lacks {expected:?}:\n{report}"
+        );
+    }
+    for absent in ["a=1&b=2", "utm_source", "#top"] {
+        assert!(!report.contains(absent), "stdout has {absent:?}:\n{report}");
+    }
+    // The list, and the same dedupe once the archive has added its links.
+    let urls = stdout(&run(&[
+        "-u",
+        &base,
+        "--unique",
+        "--urls-only",
+        "--no-banner",
+    ]));
+    assert_eq!(urls.lines().count(), 4, "{urls}");
+    use wiremock::matchers::query_param;
+    Mock::given(method("GET"))
+        .and(path("/cdx"))
+        .and(query_param("url", format!("127.0.0.1:{}/*", port(&server))))
+        .and(query_param("fl", "original"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(format!("{base}/x?utm_source=mail\n")),
+        )
+        .mount(&server)
+        .await;
+    let cdx = format!("{base}/cdx");
+    let out = run(&[
+        "-u",
+        &base,
+        "--passive",
+        "--cdx",
+        &cdx,
+        "--unique",
+        "--urls-only",
+        "--no-banner",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let (urls, err) = (stdout(&out), stderr(&out));
+    assert!(
+        err.contains("Passive OK (Wayback: 返回 1, 新增 1)")
+            && err.contains("Unique OK (8 -> 4, 合并 4)"),
+        "{err}"
+    );
+    assert_eq!(urls.lines().count(), 4, "{urls}");
+}

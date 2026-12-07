@@ -463,9 +463,11 @@ const TRACKING_PARAMS: &[&str] = &[
     "ga_campaign",
 ];
 
-/// Endpoint identity used by `--unique`: fragments without a route are dropped,
-/// tracker parameters removed and the remaining query parameters sorted, so that
+/// Endpoint identity used by `--unique`: anchors and tracker parameters are
+/// dropped and the remaining query parameters sorted, so that
 /// `/api?b=2&a=1&utm_source=x` and `/api?a=1&b=2` collapse into one endpoint.
+/// A hash route (`#/login`, `#!/login`) names a page of its own and is part
+/// of the identity; an anchor (`#top`) names a place in the page and is not.
 pub fn endpoint_key(url: &str) -> Option<String> {
     let u = Url::parse(url).ok()?;
     let mut pairs: Vec<(String, String)> = Vec::new();
@@ -507,7 +509,7 @@ pub fn endpoint_key(url: &str) -> Option<String> {
         out.push_str(&joined.join("&"));
     }
     if let Some(f) = u.fragment() {
-        if !f.is_empty() {
+        if f.starts_with('/') || f.starts_with("!/") {
             out.push('#');
             out.push_str(f);
         }
@@ -783,14 +785,60 @@ mod tests {
             Some("http://h/api?a=1&b=2")
         );
         assert_eq!(
-            endpoint_key("http://h/#/login").as_deref(),
-            Some("http://h/#/login")
+            endpoint_key("http://h/api?x=&y").as_deref(),
+            Some("http://h/api?x&y")
         );
-        assert_eq!(endpoint_key("http://h/#").as_deref(), Some("http://h/"));
+        assert_eq!(
+            endpoint_key("http://h/api?a=2&a=1").as_deref(),
+            Some("http://h/api?a=1&a=2")
+        );
+        // Trackers go, whatever their case and value; other parameters stay.
+        assert_eq!(
+            endpoint_key("http://h/x?FBCLID=abc&ref=1").as_deref(),
+            Some("http://h/x?ref=1")
+        );
+        assert_eq!(endpoint_key("http://h/x?").as_deref(), Some("http://h/x"));
+        assert_eq!(
+            endpoint_key("http://h:8080/x").as_deref(),
+            Some("http://h:8080/x")
+        );
+        // What stays apart: the value, the case of a name, the scheme, the
+        // slash, a hash route.
         assert_ne!(
             endpoint_key("http://h/api?a=1").as_deref(),
             endpoint_key("http://h/api?a=2").as_deref()
         );
+        assert_ne!(
+            endpoint_key("http://h/x?A=1").as_deref(),
+            endpoint_key("http://h/x?a=1").as_deref()
+        );
+        assert_ne!(
+            endpoint_key("http://h/x").as_deref(),
+            endpoint_key("https://h/x").as_deref()
+        );
+        assert_ne!(
+            endpoint_key("http://h/x").as_deref(),
+            endpoint_key("http://h/x/").as_deref()
+        );
+        assert_eq!(
+            endpoint_key("http://h/#/login").as_deref(),
+            Some("http://h/#/login")
+        );
+        assert_ne!(
+            endpoint_key("http://h/#/login").as_deref(),
+            endpoint_key("http://h/#/users").as_deref()
+        );
+        // An anchor is a place in the page, not an endpoint of its own.
+        assert_eq!(endpoint_key("http://h/#").as_deref(), Some("http://h/"));
+        assert_eq!(
+            endpoint_key("http://h/page#top").as_deref(),
+            Some("http://h/page")
+        );
+        assert_eq!(
+            endpoint_key("http://h/#!/login").as_deref(),
+            Some("http://h/#!/login")
+        );
+        assert!(endpoint_key("mailto:a@b.io").is_none());
     }
 
     #[test]

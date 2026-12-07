@@ -1,6 +1,8 @@
 //! Core data model shared by every stage of the pipeline
 //! (crawl → verify → fuzz → output).
 
+use std::collections::HashMap;
+
 use serde::Serialize;
 
 /// Kind of a discovered link: a regular URL, or a JavaScript file.
@@ -214,5 +216,107 @@ impl TargetResult {
             }
         }
         self.domains = domains;
+    }
+
+    /// `--unique`: one link per endpoint ([`crate::urlx::endpoint_key`]).
+    /// Of the links naming the same endpoint, the one written shortest (no
+    /// tracker, no anchor) is kept, ties going to the first found; the order
+    /// of the list is kept. The number of links dropped.
+    pub fn unique_endpoints(&mut self) -> usize {
+        let endpoints: Vec<Option<String>> = self
+            .links
+            .iter()
+            .map(|link| crate::urlx::endpoint_key(&link.key))
+            .collect();
+        // The link kept for each endpoint, as (length, position): the least.
+        let mut best: HashMap<&str, (usize, usize)> = HashMap::with_capacity(endpoints.len());
+        for (index, endpoint) in endpoints.iter().enumerate() {
+            if let Some(endpoint) = endpoint {
+                let rank = (self.links[index].key.len(), index);
+                best.entry(endpoint)
+                    .and_modify(|kept| *kept = (*kept).min(rank))
+                    .or_insert(rank);
+            }
+        }
+        let mut kept = vec![false; self.links.len()];
+        for &(_, index) in best.values() {
+            kept[index] = true;
+        }
+        let before = self.links.len();
+        let mut index = 0;
+        self.links.retain(|_| {
+            let at = index;
+            index += 1;
+            // Without an endpoint identity a link is unlike any other: kept.
+            endpoints[at].is_none() || kept[at]
+        });
+        before - self.links.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn link(key: &str) -> Link {
+        Link::new(key.to_string(), key.to_string(), LinkKind::Url, "http://h/")
+    }
+
+    #[test]
+    fn one_link_per_endpoint() {
+        let mut result = TargetResult::new("http://h/", "h");
+        for key in [
+            "http://h/",
+            "http://h/api?b=2&a=1",
+            "http://h/api?a=1&b=2",
+            "http://h/x?utm_source=news",
+            "http://h/x",
+            "http://h/page#top",
+            "http://h/page",
+            "http://h/#/login",
+            "http://h/#/users",
+            "http://h:8080/x",
+            "https://h/x",
+            "http://h/a/",
+            "http://h/a",
+        ] {
+            result.links.push(link(key));
+        }
+        result.domains = vec!["h".into(), "h:8080".into()];
+        assert_eq!(result.unique_endpoints(), 3);
+        let keys: Vec<&str> = result.links.iter().map(|l| l.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "http://h/",
+                // Ties go to the first found.
+                "http://h/api?b=2&a=1",
+                // The shortest writing is kept, wherever it was found.
+                "http://h/x",
+                "http://h/page",
+                "http://h/#/login",
+                "http://h/#/users",
+                "http://h:8080/x",
+                "https://h/x",
+                "http://h/a/",
+                "http://h/a",
+            ]
+        );
+        // Nothing left to merge.
+        assert_eq!(result.unique_endpoints(), 0);
+        assert_eq!(result.links.len(), 10);
+    }
+
+    #[test]
+    fn a_link_without_an_endpoint_stays() {
+        let mut result = TargetResult::new("http://h/", "h");
+        result.links.push(link("http://h/x"));
+        // Not a URL the key can be taken of: unlike any other.
+        result.links[0].key = "mailto:a@b.io".into();
+        result.links.push(link("http://h/x"));
+        assert_eq!(result.unique_endpoints(), 0);
+        assert_eq!(result.links.len(), 2);
+        let mut empty = TargetResult::new("http://h/", "h");
+        assert_eq!(empty.unique_endpoints(), 0);
     }
 }

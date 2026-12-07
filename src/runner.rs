@@ -279,6 +279,8 @@ struct Job {
     fuzz: Option<FuzzMode>,
     /// `--passive`
     passive: Option<PassiveStep>,
+    /// `--unique`
+    unique: bool,
     /// `-d`: the pattern and the compiled rule.
     only: Option<(String, Rule)>,
     /// `-o`
@@ -439,6 +441,7 @@ impl Job {
             status,
             fuzz: (!fuzz.is_off()).then_some(fuzz),
             passive,
+            unique: cli.unique,
             only,
             output: cli
                 .output
@@ -529,8 +532,9 @@ impl Job {
         seeds
     }
 
-    /// Crawl `seeds` into one result; with `-s` the links are verified, with
-    /// `-z` the directories fuzzed afterwards.
+    /// Crawl `seeds` into one result; `--passive` adds what the archive holds
+    /// and `--unique` keeps one link per endpoint; with `-s` the links are
+    /// verified, with `-z` the directories fuzzed afterwards.
     async fn scan(
         &self,
         target: &str,
@@ -555,6 +559,14 @@ impl Job {
             if result.interrupted || *stop.borrow() {
                 return result;
             }
+        }
+        if self.unique {
+            let before = result.links.len();
+            let dropped = result.unique_endpoints();
+            self.ui.status(format!(
+                "Unique OK ({before} -> {}, 合并 {dropped})",
+                result.links.len()
+            ));
         }
 
         let Some(filter) = &self.status else {
@@ -978,7 +990,7 @@ mod tests {
             (1, 3)
         );
         assert!(job.status.is_none() && job.fuzz.is_none() && job.only.is_none());
-        assert!(job.passive.is_none());
+        assert!(job.passive.is_none() && !job.unique);
         assert_eq!(job.layout, Layout::One);
     }
 

@@ -196,6 +196,10 @@ pub struct Cli {
     #[arg(long = "cdx", value_name = "URL")]
     pub cdx: Option<String>,
 
+    /// 同一端点只保留一条链接: 去掉 #锚点 和 utm_* 等追踪参数、查询参数排序后相同的 URL 视为同一端点 (保留写得最短的一条)
+    #[arg(long = "unique")]
+    pub unique: bool,
+
     /// 响应体读取上限, 单位 MB
     #[arg(long = "max-body", default_value = "10", value_name = "MB")]
     pub max_body: usize,
@@ -508,6 +512,7 @@ mod tests {
             "--passive",
             "--cdx",
             "http://127.0.0.1:8080/cdx",
+            "--unique",
             "--completion",
             "bash",
             "-v",
@@ -519,7 +524,7 @@ mod tests {
         );
         assert!(cli.verify_tls && cli.urls_only && cli.no_color && cli.no_banner);
         assert!(cli.no_progress && cli.no_extra_rules && cli.map_sources && cli.verbose);
-        assert!(cli.passive);
+        assert!(cli.passive && cli.unique);
         assert_eq!(cli.cdx.as_deref(), Some("http://127.0.0.1:8080/cdx"));
         assert_eq!(cli.completion.as_deref(), Some("bash"));
     }

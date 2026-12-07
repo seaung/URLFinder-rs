@@ -14,6 +14,7 @@
 - **敏感信息规则包**：在上游 5 类之后追加规则——不带引号的手机号 / 邮箱 / JWT，以及新分类 `AccessKey`（AWS / 阿里云 / 腾讯云）、`ApiKey`（Google / GitHub / GitLab / Slack / Stripe / OpenAI ...）、`PrivateKey`（PEM 头）、`Credential`（`password: "admin123"`、`.env` 里的赋值、硬编码的 `Authorization`、带账号密码的连接串）、`PrivateIp`（`10.x` / `172.16-31.x` / `192.168.x` / `169.254.x`）。`--no-extra-rules` 一次性关掉全部扩展，结果集与上游一致。
 - **验证与 Fuzz**：`-s` 验证状态码、大小、标题和 302 跳转；`-z 1/2/3` 做目录递减 / 两级 / 三级组合 Fuzz；`jsFuzzPath` 探测脚本目录。
 - **被动收集**：`--passive` 向 Wayback Machine（或 `--cdx` 指定的自建 CDX）查询目标存档过的 URL，去重后并入结果，和抓到的链接一起验证、导出。
+- **端点去重**：`--unique` 把只有锚点、追踪参数或参数顺序不同的 URL 合并为一个端点，`-s` 验证也随之少发请求。
 - **输出**：控制台报告（按状态着色）、`--urls-only` 纯列表、`-o` 导出 JSON / CSV / HTML / TXT。结果走 stdout，banner / 状态 / 进度走 stderr，重定向和管道不受干扰。
 - **网络**：rustls（不依赖系统 OpenSSL）、HTTP/2、gzip / br / deflate、`-x` 代理、`-H` 自定义请求头、`--retry` 重试、`--host-concurrency` 单主机限速、`--max-body` 体积上限。
 - **体验**：Ctrl+C 优雅停止并输出已有结果、`--completion` 生成 shell 补全、Windows 控制台直接显示中文、明确的退出码。
@@ -87,6 +88,7 @@ urlfinder-rs -u https://example.com --passive -s all   # 并入 Wayback Machine 
 | `--map-sources` | 把 source map 的 `sources` 列为链接 |
 | `--passive` | 被动收集：查询 Wayback Machine 存档过的目标 URL 并并入结果，见下文 |
 | `--cdx <URL>` | `--passive` 用的 CDX 接口地址，默认 `https://web.archive.org/cdx/search/cdx`，可换成自建 pywb |
+| `--unique` | 同一端点只保留一条链接：去掉 `#锚点`、`utm_*` / `fbclid` / `gclid` 等追踪参数并排序其余参数后相同的 URL 视为同一端点，见下文 |
 | `--max-body <MB>` | 响应体读取上限，单位 MB，默认 10 |
 | `--completion <SHELL>` | 生成 shell 自动补全脚本并退出（bash / zsh / fish / powershell / elvish） |
 | `-h, --help` / `-V, --version` | 帮助 / 版本 |
@@ -111,6 +113,14 @@ urlfinder-rs -u https://example.com --passive -s all   # 并入 Wayback Machine 
 - 目标是 `example.com` 或 `www.example.com` 时，两个名字都会查（同一个站点可能以任一名字存档）；子域名、IP 只查自己。
 - 只查存档索引，不会去抓存档页面，也不会向目标多发请求（`-s` 验证除外）。接口不通或返回非 200 时只在 stderr 提示 `Passive 失败 (<主机>): ...`，不影响退出码；CDX 请求有独立的 60 秒超时。`-ff` 时每个目标的主机各查一次。
 - 返回条数达到上限时提示 `可能有更多`，可以换自建 CDX（`--cdx http://127.0.0.1:8080/cdx`，pywb 等）或用 `-d` 缩小范围。
+
+## 端点去重（`--unique`）
+
+页面里的 `/api?b=2&a=1`、`/api?a=1&b=2`、`/x?utm_source=news`、`/page#top` 往往和 `/api?a=1&b=2`、`/x`、`/page` 是同一个接口。`--unique` 在抓取（和 `--passive`）之后、`-s` 验证之前，把这样的链接合并成一条，因此验证和 fuzz 的请求也随之减少：
+
+- 视为同一端点：去掉 `utm_*`、`fbclid`、`gclid`、`_ga` 等追踪参数后，其余查询参数（含值）相同（忽略顺序）；`#锚点` 不算端点身份，哈希路由（`#/login`、`#!/login`）算。
+- 保持分开：参数值不同、参数名大小写不同、协议不同（`http` / `https`）、末尾斜杠不同。
+- 保留哪条：写得最短的那条（没有追踪参数和锚点的），并列时取先找到的；列表顺序不变。stderr 的 `Unique OK (N -> M, 合并 K)` 给出合并数量。
 
 ## 输出
 
@@ -159,7 +169,7 @@ infoFind:            # 敏感信息规则, 分类名可以自定义
 
 ## 与上游的差异
 
-除了新增的参数（`-H`、`--retry`、`--verify-tls`、`--host-concurrency`、`-v`、`--urls-only`、`--no-*`、`--map-sources`、`--passive` / `--cdx`、`--max-body`、`--completion`、`-f -` 标准输入）和扩展的提取规则，还有这些有意的不同：
+除了新增的参数（`-H`、`--retry`、`--verify-tls`、`--host-concurrency`、`-v`、`--urls-only`、`--no-*`、`--map-sources`、`--passive` / `--cdx`、`--unique`、`--max-body`、`--completion`、`-f -` 标准输入）和扩展的提取规则，还有这些有意的不同：
 
 | 行为 | 上游 | 本项目 |
 |---|---|---|
