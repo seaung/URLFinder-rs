@@ -11,7 +11,7 @@
 - **与上游兼容**：同样的 `-u / -f / -ff / -m / -s / -z / -d / -o ...` 参数（含 `-max`、`-time`、`-u=value` 等写法），同样的 `config.yaml` 键名；上游的规则逐条保留，扩展规则排在它们之后。
 - **抓取**：`-m 1` 只看入口页；`-m 2` 沿链接与脚本递归（`urlSteps` / `jsSteps` 可配）；`-m 3` 在此基础上不请求 `delete` / `remove` 等危险路由。支持 `<base href>`、重定向后按最终 URL 解析、GBK 等字符集、响应体上限。
 - **提取**：上游正则 + DOM 解析（未加引号的属性、HTML 实体、`iframe` / `form` / `srcset` / `meta refresh` / 内联 CSS）+ JS 启发式（`import` / `require` / `fetch` / `url:` 键 / 模板字符串）+ source map（`sourcesContent` 里的原始源码）。
-- **敏感信息规则包**：在上游 5 类之后追加规则——不带引号的手机号 / 邮箱 / JWT，以及新分类 `AccessKey`（AWS / 阿里云 / 腾讯云）、`ApiKey`（Google / GitHub / GitLab / Slack / Stripe / OpenAI ...）、`PrivateKey`（PEM 头）、`Credential`（`password: "admin123"`、`.env` 里的赋值、硬编码的 `Authorization`、带账号密码的连接串）、`PrivateIp`（`10.x` / `172.16-31.x` / `192.168.x` / `169.254.x`）。`--no-extra-rules` 一次性关掉全部扩展，结果集与上游一致。
+- **敏感信息规则包**：在上游 5 类之后追加规则——不带引号的手机号 / 邮箱 / JWT，以及新分类 `AccessKey`（AWS / 阿里云 / 腾讯云）、`ApiKey`（Google / GitHub / GitLab / Slack / Stripe / OpenAI ...）、`PrivateKey`（PEM 头）、`Credential`（`password: "admin123"`、`.env` 里的赋值、硬编码的 `Authorization`、带账号密码的连接串）、`PrivateIp`（`10.x` / `172.16-31.x` / `192.168.x` / `169.254.x`）。`--no-extra-rules` 一次性关掉全部扩展，结果集与上游一致（只少掉上游的无效链接，见「与上游的差异」）。
 - **验证与 Fuzz**：`-s` 验证状态码、大小、标题和 302 跳转；`-z 1/2/3` 做目录递减 / 两级 / 三级组合 Fuzz；`jsFuzzPath` 探测脚本目录。
 - **被动收集**：`--passive` 向 Wayback Machine（或 `--cdx` 指定的自建 CDX）查询目标存档过的 URL，去重后并入结果，和抓到的链接一起验证、导出。
 - **端点去重**：`--unique` 把只有锚点、追踪参数或参数顺序不同的 URL 合并为一个端点，`-s` 验证也随之少发请求。
@@ -84,7 +84,7 @@ urlfinder-rs -u https://example.com --passive -s all   # 并入 Wayback Machine 
 | `-v, --verbose` | 输出详细信息：配置来源、各目标失败的请求数 |
 | `--urls-only` | 只输出 URL 列表（每行一个），便于交给其他工具 |
 | `--no-color` / `--no-banner` / `--no-progress` | 关闭颜色 / banner / 进度条 |
-| `--no-extra-rules` | 只用上游的规则提取：关闭 DOM 解析、启发式匹配、source map 扫描和敏感信息规则包，结果集与上游一致 |
+| `--no-extra-rules` | 只用上游的规则提取：关闭 DOM 解析、启发式匹配、source map 扫描和敏感信息规则包，结果集与上游一致（由差分测试保证，只少掉上游的无效链接） |
 | `--map-sources` | 把 source map 的 `sources` 列为链接 |
 | `--passive` | 被动收集：查询 Wayback Machine 存档过的目标 URL 并并入结果，见下文 |
 | `--cdx <URL>` | `--passive` 用的 CDX 接口地址，默认 `https://web.archive.org/cdx/search/cdx`，可换成自建 pywb |
@@ -183,6 +183,8 @@ infoFind:            # 敏感信息规则, 分类名可以自定义
 | 控制台 URL | 百分号解码后输出（`+` 会变空格） | 按请求时的样子输出，可直接复制 |
 | 空的信息分类 | 打印 | 不打印 |
 | 默认敏感信息规则 | 5 类，值须带引号 | 上游 5 类 + 规则包（不带引号的值、云密钥、凭据、内网地址），`--no-extra-rules` 退回 |
+| 默认模式多找到的链接 | 正则漏掉短脚本名（`/app.js`：`/` 与 `.js` 之间要求至少 5 个字符）及其整棵子树、`href` / `action` 以外的属性（`<iframe src=…>`）、`meta refresh`、JS 里的接口路径 | DOM 解析与启发式匹配补上（差分测试里 SPA 夹具 `-m 2`：上游 4 条，本项目 18 条） |
+| `--no-extra-rules` 的结果集 | 列出无法打开的链接 | 与上游一致，只少掉这三类：端口写错的 `http://host:8080:1/x`、非 http 引用拼到页面上的 `…/dist/webpack://app/x.js`、在 HTML 实体的 `;` 处截断的 `…?x=1&amp`（默认模式还原为 `…?x=1&y=2`） |
 | `-o 目录` | csv / json / html | 另加 txt（控制台报告的文本版） |
 | TLS | Go 标准库，不校验证书 | rustls，默认不校验，`--verify-tls` 开启 |
 
@@ -238,7 +240,19 @@ async fn main() -> anyhow::Result<()> {
 cargo test            # 单元测试 + 对本地 mock 服务器的端到端测试
 cargo clippy --all-targets
 cargo fmt --all -- --check
+
+# 与上游的差分测试：需要用 Go 装的上游二进制，没有设置时自动跳过
+go install github.com/pingc0y/URLFinder@master
+URLFINDER_UPSTREAM=<GOPATH>/bin/URLFinder cargo test --test upstream_diff -- --nocapture
 ```
+
+差分测试（`tests/upstream_diff.rs`）用两个本地 mock 服务器搭出 5 组离线夹具——相对路径、SPA、GBK、source map、带端口与协议相对的绝对链接——各跑 6 组参数（`-m 1/2/3`、`-s all`、`-z`、`-d`），逐条比较两边 JSON 里的链接：
+
+- `--no-extra-rules`：不得多出上游没有的链接；不得遗漏，上游自身的缺陷（上表三类）除外；
+- 默认模式：上游的真实链接 100% 出现在结果里，被截断的链接以完整形式出现；
+- `-s` 验证：两边都列出的链接，状态码与大小相同。
+
+多出来的链接只打印、不断言，那正是扩展的意义。设置 `URLFINDER_DIFF_OUT=<目录>` 可把两边每次运行的 JSON 报告保留下来对照。
 
 开发计划见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 

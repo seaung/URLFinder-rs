@@ -149,6 +149,35 @@ async fn verified_report_and_url_list() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fragment_is_not_a_redirect() {
+    // The fragment never reaches the server: `/#/orders` answers like `/`,
+    // and is verified as such, not as a redirect to `/`.
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(r#"<html><body><a href="/#/orders">Orders</a></body></html>"#)
+                .insert_header("content-type", "text/html; charset=utf-8"),
+        )
+        .mount(&server)
+        .await;
+    let out = run(&[
+        "-u",
+        &format!("{}/", server.uri()),
+        "-s",
+        "all",
+        "--no-banner",
+    ]);
+    let out = stdout(&out);
+    assert!(
+        out.contains("/#/orders") && out.contains("Status: 200"),
+        "{out}"
+    );
+    assert!(!out.contains("302") && !out.contains(" -> "), "{out}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn thorough_mode_reads_the_script() {
     let server = site().await;
     let url = format!("{}/app", server.uri());

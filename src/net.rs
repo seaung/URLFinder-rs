@@ -219,17 +219,20 @@ impl Client {
     }
 
     async fn attempt(&self, url: &str, need: Need) -> Result<Fetched, FetchError> {
-        let parsed = url::Url::parse(url).map_err(|_| FetchError::InvalidUrl(url.to_string()))?;
-        if !crate::urlx::is_http_scheme(parsed.scheme()) {
+        let mut sent = url::Url::parse(url).map_err(|_| FetchError::InvalidUrl(url.to_string()))?;
+        if !crate::urlx::is_http_scheme(sent.scheme()) {
             return Err(FetchError::InvalidUrl(url.to_string()));
         }
+        // The fragment never goes over the wire, so the URL a request ends at
+        // lacks it even when nothing redirected: what went out is compared.
+        sent.set_fragment(None);
         let start = Instant::now();
-        let mut resp = self.http.get(parsed).send().await.map_err(classify)?;
+        let mut resp = self.http.get(sent.clone()).send().await.map_err(classify)?;
 
         let status = resp.status().as_u16();
         let final_url =
             crate::urlx::normalize(resp.url().as_str()).unwrap_or_else(|| resp.url().to_string());
-        let redirected_from = (final_url != url).then(|| url.to_string());
+        let redirected_from = (final_url != sent.as_str()).then(|| url.to_string());
         if let Some(from) = &redirected_from {
             if let Ok(mut map) = self.redirects.lock() {
                 map.insert(from.clone(), final_url.clone());
@@ -722,6 +725,15 @@ mod tests {
         assert_eq!(page.body.as_slice(), b"<title>t</title>");
         assert_eq!(page.size, 16);
         assert_eq!(page.redirected_from, None);
+
+        // A fragment is not sent, so a URL carrying one is not a redirect.
+        let fragment = client
+            .get(&format!("{}/page#/orders", server.uri()), Need::Body)
+            .await
+            .unwrap();
+        assert_eq!(fragment.status, 200);
+        assert_eq!(fragment.redirected_from, None);
+        assert_eq!(fragment.url, format!("{}/page", server.uri()));
 
         let redirected = client
             .get(&format!("{}/moved", server.uri()), Need::Body)
