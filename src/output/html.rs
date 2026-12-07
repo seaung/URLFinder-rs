@@ -76,15 +76,22 @@ pub fn render_html(report: &Report, meta: &ReportMeta) -> String {
         link_card(&mut out, report, "URL to Fuzz", &report.fuzz, true);
     }
 
+    // One row per host, its registrable domain first; hosts of one domain
+    // follow each other, so the table reads like the console's groups.
     let domains: Vec<String> = report
-        .domains
+        .domain_groups()
         .iter()
-        .map(|domain| cell(domain, false))
+        .flat_map(|group| {
+            group
+                .hosts
+                .iter()
+                .map(move |host| format!("{}{}", cell(&group.domain, false), cell(host, false)))
+        })
         .collect();
     card(
         &mut out,
         &count_heading("Domains", report.domains.len()),
-        |out| table(out, &["Domain"], domains),
+        |out| table(out, &["Domain", "Host"], domains),
     );
 
     let rows: Vec<String> = report
@@ -513,6 +520,38 @@ mod tests {
             columns.iter().filter(|c| c.as_str() == "Source").count(),
             5,
             "{columns:#?}"
+        );
+    }
+
+    #[test]
+    fn domains_table_groups_hosts_under_their_domain() {
+        let mut result = result();
+        result
+            .links
+            .push(link("http://sub.example.com/x", LinkKind::Url, 200));
+        let html = render_html(
+            &Report::build(&result, ReportOptions::default()),
+            &ReportMeta::default(),
+        );
+        // The heading still counts hosts and there is a row per host; the
+        // first column names the registrable domain, so subdomains line up.
+        let card = html
+            .split("<h3>Domains <span class=\"count\">3</span></h3>")
+            .nth(1)
+            .and_then(|rest| rest.split("</table>").next())
+            .unwrap();
+        let (head, body) = card.split_once("<tbody>").unwrap();
+        assert!(
+            head.ends_with("\n<table><thead><tr><th>Domain</th><th>Host</th></tr></thead>"),
+            "{card}"
+        );
+        assert_eq!(
+            body,
+            "<tr><td>example.com</td><td>example.com</td></tr>\n\
+             <tr><td>example.com</td><td>sub.example.com</td></tr>\n\
+             <tr><td>other.io</td><td>other.io</td></tr>\n\
+             </tbody>",
+            "{card}"
         );
     }
 

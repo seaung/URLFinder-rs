@@ -364,11 +364,13 @@ pub fn host_of(url: &str) -> Option<String> {
     u.host_str().map(str::to_string)
 }
 
-/// The "main" host used for grouping: an IP literal, a single label (`localhost`),
-/// or the last two labels of a domain (`a.b.example.com` -> `example.com`).
+/// The "main" host used for grouping: an IP literal, a single label (`localhost`)
+/// or the registrable domain (`a.b.example.com` -> `example.com`,
+/// `www.example.com.cn` -> `example.com.cn`).
 ///
-/// Mirrors upstream `GetHost` without its quirks (no public-suffix list, so
-/// `example.com.cn` groups as `com.cn`, exactly like upstream).
+/// Unlike upstream's `GetHost` (always the last two labels) the domain follows
+/// the Public Suffix List, so a target `www.example.com.cn` does not pull every
+/// `*.com.cn` link into its main group.
 pub fn registrable_host(url: &str) -> Option<String> {
     let u = Url::parse(url).ok()?;
     let host = u.host_str()?;
@@ -376,19 +378,44 @@ pub fn registrable_host(url: &str) -> Option<String> {
         Some(url::Host::Ipv4(_)) | Some(url::Host::Ipv6(_)) => return Some(host.to_string()),
         Some(url::Host::Domain(_)) | None => {}
     }
+    Some(registrable_domain(host))
+}
+
+/// The registrable domain of a host name: itself for IPs, single labels and
+/// bare public suffixes (`localhost`, `com.cn`), otherwise the domain the
+/// Public Suffix List registers one level beneath the suffix (`a.b.example.com`
+/// -> `example.com`, `foo.github.io` -> `foo.github.io`, `x.github.com` ->
+/// `github.com`).
+pub fn registrable_domain(host: &str) -> String {
     let host = host.trim_end_matches('.');
     if host.parse::<IpAddr>().is_ok() {
-        return Some(host.to_string());
+        return host.to_string();
     }
-    let labels: Vec<&str> = parse_host_labels(host)?.0;
-    if labels.len() >= 4 && labels.iter().all(|l| l.parse::<u8>().is_ok()) {
-        return Some(host.to_string()); // e.g. 999.1.1.1 - treated as an address
+    if let Some((labels, _)) = parse_host_labels(host) {
+        if labels.len() >= 4 && labels.iter().all(|l| l.bytes().all(|b| b.is_ascii_digit())) {
+            return host.to_string(); // e.g. 999.1.1.1 - treated as an address
+        }
     }
-    Some(match labels.len() {
-        0 => host.to_string(),
-        1 => labels[0].to_string(),
-        n => format!("{}.{}", labels[n - 2], labels[n - 1]),
-    })
+    let lower;
+    let name = if host.bytes().any(|b| b.is_ascii_uppercase()) {
+        lower = host.to_ascii_lowercase();
+        lower.as_str()
+    } else {
+        host
+    };
+    psl::domain_str(name).unwrap_or(name).to_string()
+}
+
+/// The host of a `host[:port]` string, IPv6 brackets kept (`[::1]:8080` ->
+/// `[::1]`, `example.com:8080` -> `example.com`).
+pub fn host_only(host: &str) -> &str {
+    if let Some(rest) = host.strip_prefix('[') {
+        return match rest.find(']') {
+            Some(end) => &host[..end + 2],
+            None => host,
+        };
+    }
+    host.split(':').next().unwrap_or(host)
 }
 
 /// True when `url` belongs to the registrable `host` (used for main/other grouping).
@@ -718,15 +745,46 @@ mod tests {
     }
 
     #[test]
-    fn registrable_host_groups_like_upstream() {
+    fn registrable_host_follows_the_public_suffix_list() {
         assert_eq!(
             registrable_host("http://www.a.b.example.com:8080/x").as_deref(),
             Some("example.com")
         );
         assert_eq!(
-            registrable_host("http://example.com.cn/").as_deref(),
-            Some("com.cn")
+            registrable_host("http://www.example.com.cn/").as_deref(),
+            Some("example.com.cn")
         );
+        // The private part of the list: every tenant gets a domain of their own.
+        assert_eq!(
+            registrable_host("http://foo.bar.github.io/").as_deref(),
+            Some("bar.github.io")
+        );
+        assert_eq!(
+            registrable_host("http://foo.github.com/").as_deref(),
+            Some("github.com")
+        );
+        // Unknown TLD, trailing dot, uppercase.
+        assert_eq!(
+            registrable_host("http://a.b.Example.Invalid./").as_deref(),
+            Some("example.invalid")
+        );
+        assert_eq!(
+            registrable_host("http://www.example.xn--fiqs8s/").as_deref(),
+            Some("example.xn--fiqs8s")
+        );
+        assert_eq!(
+            registrable_host("http://xn--fiqs8s.example.cn/").as_deref(),
+            Some("example.cn")
+        );
+    }
+
+    #[test]
+    fn registrable_host_keeps_addresses_and_single_labels() {
+        assert_eq!(
+            registrable_host("http://example.com.cn/").as_deref(),
+            Some("example.com.cn")
+        );
+        assert_eq!(registrable_domain("com.cn"), "com.cn");
         assert_eq!(
             registrable_host("http://127.0.0.1:8080/").as_deref(),
             Some("127.0.0.1")
@@ -739,10 +797,26 @@ mod tests {
             registrable_host("http://localhost:8080/").as_deref(),
             Some("localhost")
         );
+        assert_eq!(registrable_domain("999.1.1.1"), "999.1.1.1");
+        assert_eq!(registrable_host("http://999.1.1.1/"), None); // rejected by the parser
+        assert_eq!(host_only("example.com"), "example.com");
+        assert_eq!(host_only("example.com:8080"), "example.com");
+        assert_eq!(host_only("[::1]"), "[::1]");
+        assert_eq!(host_only("[::1]:8080"), "[::1]");
+        assert_eq!(host_only("[::1"), "[::1");
         assert!(belongs_to_host("http://api.example.com/x", "example.com"));
+        assert!(belongs_to_host(
+            "http://api.example.com.cn/x",
+            "example.com.cn"
+        ));
+        assert!(!belongs_to_host("http://example.com.cn/x", "other.com.cn"));
         assert!(!belongs_to_host(
             "http://example.com.evil.io/x",
             "example.com"
+        ));
+        assert!(!belongs_to_host(
+            "http://other.github.io/x",
+            "foo.github.io"
         ));
     }
 

@@ -149,6 +149,85 @@ async fn verified_report_and_url_list() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subdomains_are_grouped_in_the_reports() {
+    let server = MockServer::start().await;
+    let mirror = MockServer::start().await;
+    // Links to the page's own host, to the same host on another port, to a
+    // subdomain and to the apex domain (`example.com` would do, but upstream's
+    // default `urlFiler` blacklists it as a placeholder).
+    let page = format!(
+        r#"<html><body><a href="{server}/self">Self</a><a href="{mirror}/x">Mirror</a><a href="https://www.other.io/a">Sub</a><a href="https://other.io/b">Apex</a></body></html>"#,
+        server = server.uri(),
+        mirror = mirror.uri()
+    );
+    for (route, body) in [
+        (&server, page.as_str()),
+        (&mirror, "<html><body></body></html>"),
+    ] {
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(body)
+                    .insert_header("content-type", "text/html"),
+            )
+            .mount(route)
+            .await;
+    }
+    let (here, there) = (port(&server), port(&mirror));
+    let url = format!("{}/", server.uri());
+    let out = run(&["-u", &url, "--no-banner"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let report = stdout(&out);
+    // Two hosts under `127.0.0.1`, two under `other.io`: the count is the
+    // number of hosts, each group a headline over indented host lines.
+    let grouped = format!(
+        "4 Domain\n127.0.0.1 (2)\n    127.0.0.1:{here} \n    127.0.0.1:{there} \nother.io (2)\n    www.other.io \n    other.io \n"
+    );
+    assert!(report.contains(&grouped), "{report}");
+
+    // The text file holds the same section, the HTML table a column per
+    // domain and host; CSV and JSON keep upstream's flat list.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let out = run(&["-u", &url, "-o", root.to_str().unwrap(), "--no-banner"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let host = format!("127.0.0.1：{here}");
+    let read = |ext: &str| {
+        let file = root.join(&host).join(format!("{host}.{ext}"));
+        std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()))
+    };
+    assert!(read("txt").contains(&grouped), "{}", read("txt"));
+    assert!(
+        read("html").contains(&format!(
+            "<th>Domain</th><th>Host</th></tr></thead><tbody>\
+             <tr><td>127.0.0.1</td><td>127.0.0.1:{here}</td></tr>\n\
+             <tr><td>127.0.0.1</td><td>127.0.0.1:{there}</td></tr>\n\
+             <tr><td>other.io</td><td>www.other.io</td></tr>\n\
+             <tr><td>other.io</td><td>other.io</td></tr>\n"
+        )),
+        "{}",
+        read("html")
+    );
+    let csv = read("csv");
+    assert!(
+        csv.contains(&format!(
+            "4 Domain\n127.0.0.1:{here}\n127.0.0.1:{there}\nwww.other.io\nother.io\n"
+        )),
+        "{csv}"
+    );
+    let json: serde_json::Value = serde_json::from_str(&read("json")).unwrap();
+    assert_eq!(
+        json["domain"],
+        serde_json::json!([
+            format!("127.0.0.1:{here}"),
+            format!("127.0.0.1:{there}"),
+            "www.other.io",
+            "other.io"
+        ])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fragment_is_not_a_redirect() {
     // The fragment never reaches the server: `/#/orders` answers like `/`,
     // and is verified as such, not as a redirect to `/`.

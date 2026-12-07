@@ -13,6 +13,9 @@
 //! - the sort is stable (upstream's selection sort reorders equal statuses);
 //! - a link belongs to the main group when its registrable host is the
 //!   target's, not when its URL merely contains that string;
+//! - the Domain section of the console, text and HTML reports groups the hosts
+//!   by registrable domain (Public Suffix List); CSV and JSON keep upstream's
+//!   flat list;
 //! - the console's bracket column lines up with the longest URL (up to 100
 //!   characters) instead of upstream's average URL length plus 10;
 //! - empty information categories are not printed;
@@ -93,10 +96,29 @@ pub struct Report {
     pub url_other: Vec<Link>,
     /// Hits of the `-z` directory fuzz, sorted by status.
     pub fuzz: Vec<Link>,
-    /// Distinct `host[:port]` of the reported links, in report order.
+    /// Distinct `host[:port]` of the reported links, in report order. See
+    /// [`Report::domain_groups`] for them grouped by registrable domain.
     pub domains: Vec<String>,
     /// Information hits by category, empty categories left out.
     pub infos: Vec<InfoGroup>,
+}
+
+/// The hosts of one registrable domain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DomainGroup<'a> {
+    /// The registrable domain (`example.com`), an IP (`127.0.0.1`) or a single
+    /// label (`localhost`).
+    pub domain: String,
+    /// Its `host[:port]` entries, in report order.
+    pub hosts: Vec<&'a str>,
+}
+
+impl DomainGroup<'_> {
+    /// More than one host: worth a headline of its own. A lone host is printed
+    /// the way upstream prints it.
+    pub fn is_grouped(&self) -> bool {
+        self.hosts.len() > 1
+    }
 }
 
 /// What a report depends on besides the results.
@@ -175,6 +197,26 @@ impl Report {
             .chain(&self.js_other)
             .chain(&self.url)
             .chain(&self.url_other)
+    }
+
+    /// [`Report::domains`] grouped by registrable domain (Public Suffix List),
+    /// groups in order of first appearance and each group's hosts in report
+    /// order: `www.example.com`, `api.example.com:8443`, `other.io` become
+    /// `example.com: [www.example.com, api.example.com:8443]` and
+    /// `other.io: [other.io]`. A group of one host stands for itself.
+    pub fn domain_groups(&self) -> Vec<DomainGroup<'_>> {
+        let mut groups: Vec<DomainGroup<'_>> = Vec::new();
+        for host in &self.domains {
+            let domain = urlx::registrable_domain(urlx::host_only(host));
+            match groups.iter_mut().find(|group| group.domain == domain) {
+                Some(group) => group.hosts.push(host.as_str()),
+                None => groups.push(DomainGroup {
+                    domain,
+                    hosts: vec![host.as_str()],
+                }),
+            }
+        }
+        groups
     }
 }
 
@@ -428,6 +470,64 @@ mod tests {
         );
         assert_eq!(urls(&report.url), ["http://example.com:8080/p"]);
         assert!(!report.verified);
+    }
+
+    #[test]
+    fn domains_are_grouped_by_registrable_domain() {
+        let report = Report::build(&result(), opts(true));
+        let groups = report.domain_groups();
+        let shown: Vec<(&str, Vec<&str>)> = groups
+            .iter()
+            .map(|g| (g.domain.as_str(), g.hosts.clone()))
+            .collect();
+        // Order of first appearance; hosts keep their report order.
+        assert_eq!(
+            shown,
+            [
+                (
+                    "example.com",
+                    vec!["sub.example.com", "example.com", "example.com:8080"]
+                ),
+                ("other.io", vec!["other.io"]),
+            ]
+        );
+        assert!(groups[0].is_grouped() && !groups[1].is_grouped());
+        assert_eq!(
+            groups.iter().map(|g| g.hosts.len()).sum::<usize>(),
+            report.domains.len()
+        );
+
+        // Ports share a domain; an IP with ports is a group of its own; other
+        // sites under the same suffix and IPv6 literals stand alone.
+        let mut result = TargetResult::new("http://www.example.com.cn/", "example.com.cn");
+        for key in [
+            "http://www.example.com.cn/",
+            "http://baidu.com.cn/",
+            "http://127.0.0.1:8080/",
+            "http://api.example.com.cn/",
+            "http://[::1]:8080/",
+            "http://127.0.0.1:9000/",
+        ] {
+            result.links.push(link(key, LinkKind::Url, 200));
+        }
+        let report = Report::build(&result, opts(false));
+        let groups = report.domain_groups();
+        let shown: Vec<(&str, Vec<&str>)> = groups
+            .iter()
+            .map(|g| (g.domain.as_str(), g.hosts.clone()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (
+                    "example.com.cn",
+                    vec!["www.example.com.cn", "api.example.com.cn"]
+                ),
+                ("baidu.com.cn", vec!["baidu.com.cn"]),
+                ("127.0.0.1", vec!["127.0.0.1:8080", "127.0.0.1:9000"]),
+                ("[::1]", vec!["[::1]:8080"]),
+            ]
+        );
     }
 
     #[test]

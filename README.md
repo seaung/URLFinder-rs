@@ -127,6 +127,17 @@ urlfinder-rs -u https://example.com --passive -s all   # 并入 Wayback Machine 
 - **stdout 只有结果**：控制台报告、`--urls-only` 的 URL 列表，或 `-o` 写出的每个文件的 `NJS + MURL --> 路径`。`Target URL:`、`Spider OK`、`Start N Validate...`、进度条和 banner 都在 stderr，`urlfinder-rs -u example.com > out.txt` 得到的是干净的结果。
 - **`-o`**：给目录时导出四种格式到 `<目录>/<站点>/<站点>.{json,csv,html,txt}`；给文件名时只导出那一种。JSON 的键与上游一致：`domain` / `fuzz` / `info` / `js` / `jsOther` / `url` / `urlOther`（`-d` 时没有 `*Other`）。`--urls-only` 优先于 `-o`。
 - **`-f`** 每个目标一份结果，之间用一行 `----------------------------------------` 分隔；**`-ff`** 把所有目标合并成一份。
+- **Domain 段按子域名分组**：主机按公共后缀列表下的可注册域名归类。一个域名下有多个主机时，先给一行 `域名 (数量)`，主机缩进列在下面；只有一个主机的域名和上游一样单独成行。`N Domain` 的计数仍是主机数。控制台和 txt 报告如此，html 报告的 Domains 表分 `Domain` / `Host` 两列（每个主机一行）；csv / json 保持上游的平铺列表。
+
+  ```text
+  4 Domain
+  example.com (3)
+      www.example.com
+      api.example.com:8443
+      example.com
+  cdn.other.net
+  ```
+
 - 管道被关闭（如 `| head`）时静默结束，不会因写入失败报错。
 
 ## 配置文件
@@ -178,7 +189,8 @@ infoFind:            # 敏感信息规则, 分类名可以自定义
 | 未指定目标 / 参数错误 | 退出码 0 | 退出码 1，提示 `参数错误: ...` |
 | Ctrl+C | 直接终止 | 停止请求并输出已有结果，退出码 130 |
 | 报告排序 | 选择排序，相同状态码的顺序会变 | 稳定排序 |
-| 主域分组 | URL 包含主域字符串即算 | 按可注册域名判断 |
+| 主域分组 | URL 包含主域字符串即算；主域固定取最后两段（`www.example.com.cn` → `com.cn`，于是 `*.com.cn` 的外站链接都进了主组） | 按公共后缀列表取可注册域名（`example.com.cn`）判断，子域名归主组，同后缀的其它站点归 Other |
+| Domain 段 | 每个主机一行 | 同一可注册域名下的主机归组显示（见「输出」）；csv / json 仍是平铺列表 |
 | 控制台 URL 列宽 | 平均 URL 长度 + 10 | 与最长 URL 对齐（上限 100 字符） |
 | 控制台 URL | 百分号解码后输出（`+` 会变空格） | 按请求时的样子输出，可直接复制 |
 | 空的信息分类 | 打印 | 不打印 |

@@ -36,7 +36,7 @@ pub enum Color {
     Warn,
     /// Everything else.
     Bad,
-    /// The banner (upstream's `LightCyan`).
+    /// The banner and the headlines of grouped domains (upstream's `LightCyan`).
     Cyan,
 }
 

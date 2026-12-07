@@ -6,6 +6,16 @@
 //!
 //! 1 URL to Other
 //! ```
+//!
+//! Hosts of one registrable domain are grouped in the Domain section:
+//!
+//! ```text
+//! 3 Domain
+//! example.com (2)
+//!     www.example.com
+//!     api.example.com:8443
+//! cdn.other.net
+//! ```
 
 use std::borrow::Cow;
 use std::fmt::Write;
@@ -92,8 +102,24 @@ pub fn render_console(report: &Report, style: &Style, urls_only: bool) -> String
 
     out.push('\n');
     let _ = writeln!(out, "{} Domain", report.domains.len());
-    for domain in &report.domains {
-        let _ = writeln!(out, "{} ", style.paint(domain, Color::Url));
+    // Subdomains of one registrable domain share a headline; a host that
+    // stands alone gets the line upstream prints.
+    for group in report.domain_groups() {
+        if !group.is_grouped() {
+            let _ = writeln!(out, "{} ", style.paint(group.hosts[0], Color::Url));
+            continue;
+        }
+        let _ = writeln!(
+            out,
+            "{}",
+            style.paint(
+                &format!("{} ({})", group.domain, group.hosts.len()),
+                Color::Cyan
+            )
+        );
+        for host in &group.hosts {
+            let _ = writeln!(out, "    {} ", style.paint(host, Color::Url));
+        }
     }
 
     for group in &report.infos {
@@ -323,6 +349,55 @@ mod tests {
                 "\n Email \n",
                 "a@b.io     [ Source: http://example.com/app.js ]\n",
             )
+        );
+    }
+
+    #[test]
+    fn subdomains_are_grouped_under_their_domain() {
+        let mut result = result();
+        result
+            .links
+            .push(link("http://sub.example.com/x", LinkKind::Url, 200));
+        result
+            .links
+            .push(link("http://api.example.com:8443/x", LinkKind::Url, 200));
+        let report = Report::build(
+            &result,
+            super::super::ReportOptions {
+                verified: false,
+                fuzzed: false,
+                only: None,
+            },
+        );
+        let text = render_console(&report, &Style::plain(), false);
+        // The count is the number of hosts; a group gets a headline with its
+        // own count, and the host lines are indented under it.
+        let section = text.split("\n4 Domain\n").nth(1).unwrap();
+        assert!(
+            section.starts_with(concat!(
+                "example.com (3)\n",
+                "    example.com \n",
+                "    sub.example.com \n",
+                "    api.example.com:8443 \n",
+                "other.io \n",
+                "\n",
+            )),
+            "{section}"
+        );
+        // The headline is the banner's colour, the hosts stay URL blue.
+        let text = render_console(&report, &Style::colored(), false);
+        assert!(
+            text.contains(concat!(
+                "\n\x1b[96mexample.com (3)\x1b[0m\n",
+                "    \x1b[94mexample.com\x1b[0m \n",
+                "    \x1b[94msub.example.com\x1b[0m \n",
+            )),
+            "{text}"
+        );
+        assert_eq!(
+            text.matches("\x1b[").count(),
+            text.matches("\x1b[0m").count() * 2,
+            "{text}"
         );
     }
 
