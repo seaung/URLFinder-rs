@@ -165,6 +165,9 @@ pub struct TargetResult {
     pub crawled: usize,
     /// Failed requests during the crawl phase.
     pub errors: usize,
+    /// The crawl's last failed request and what it said (`<url>: <error>`),
+    /// for the status line of a target that came back with nothing.
+    pub error: Option<String>,
     /// `-max` was reached: the link list is truncated.
     pub truncated: bool,
     /// Interrupted by Ctrl+C: results are partial.

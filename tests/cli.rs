@@ -420,6 +420,25 @@ async fn nothing_found_and_unreachable_targets() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_target_that_could_not_be_reached_says_why() {
+    // Nothing listens on the port, and the URL says which scheme to speak:
+    // not an error (upstream exits 0 as well), but the crawl's one failed
+    // request is counted and its reason shown - without `-v`.
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let url = format!("http://127.0.0.1:{port}/");
+    let out = run(&["-u", &url, "--no-banner"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).is_empty(), "{}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains("Spider OK (1 failed)"), "{err}");
+    assert!(err.contains(&format!("{url}: 连接失败")), "{err}");
+    assert!(err.contains("未获取到数据"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exit_codes_and_messages() {
     let out = run(&["--no-banner"]);
     assert_eq!(out.status.code(), Some(1));

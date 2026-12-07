@@ -295,6 +295,16 @@ fn bar_style(template: &str) -> ProgressStyle {
         .progress_chars("=>-")
 }
 
+/// `Validate OK`, and `Validate OK (3 failed)` when requests failed: a
+/// count that is not zero shows whether or not `-v` was given.
+fn phase_ok(label: &str, failed: usize) -> String {
+    if failed > 0 {
+        format!("{label} ({failed} failed)")
+    } else {
+        label.to_string()
+    }
+}
+
 /// Where the targets come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Layout {
@@ -763,12 +773,24 @@ impl Job {
         let crawler = session.crawler.clone().with_progress(progress.crawl());
         let mut result = crawler.crawl(target, seeds, stop).await;
         progress.finish();
-        let detail = if self.ui.verbose {
-            format!(" ({} documents, {} failed)", result.crawled, result.errors)
-        } else {
-            String::new()
+        // A count of failed documents is shown whether or not `-v` was
+        // given: a target that came back short should not look whole. With
+        // `-v` it comes with the documents crawled; when there is nothing
+        // else to show, the last failure says why.
+        let status = match (self.ui.verbose, result.errors) {
+            (true, _) => format!(
+                "Spider OK ({} documents, {} failed)",
+                result.crawled, result.errors
+            ),
+            (false, 0) => "Spider OK".to_string(),
+            (false, failed) => format!("Spider OK ({failed} failed)"),
         };
-        self.ui.status(format!("Spider OK{detail}"));
+        self.ui.status(status);
+        if let Some(error) = &result.error {
+            if self.ui.verbose || result.is_empty() {
+                self.ui.status(format!("  {error}"));
+            }
+        }
         if result.interrupted || *stop.borrow() {
             return result;
         }
@@ -798,7 +820,7 @@ impl Job {
             concurrency: self.concurrency,
             host_concurrency: self.host_concurrency,
         };
-        Verifier::new(
+        let failed = Verifier::new(
             &session.client,
             VerifyOptions {
                 filter: filter.clone(),
@@ -813,7 +835,7 @@ impl Job {
         .await;
         progress.finish();
         progress.announce(0);
-        self.ui.status("Validate OK");
+        self.ui.status(phase_ok("Validate OK", failed));
         if result.interrupted || *stop.borrow() {
             return result;
         }
@@ -836,7 +858,7 @@ impl Job {
                         .await;
                     progress.finish();
                     progress.announce(0);
-                    self.ui.status("Fuzz OK");
+                    self.ui.status(phase_ok("Fuzz OK", fuzzed.failed));
                     if fuzzed.truncated {
                         self.ui.status(format!(
                             "注: fuzz 候选超过 {} 个, 已截断",

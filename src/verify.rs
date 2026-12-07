@@ -140,11 +140,13 @@ impl Verifier {
     }
 
     /// Verify `result` in place: links are labelled, filled in or removed.
+    /// The value is how many links were removed because their request
+    /// failed (a timeout kept as such is not one of them).
     ///
     /// Sending `true` on `stop` ends the verification early: links whose
     /// request was not answered stay as they are (listed, without status) and
     /// `interrupted` is set on the result.
-    pub async fn run(self, result: &mut TargetResult, stop: &mut watch::Receiver<bool>) {
+    pub async fn run(self, result: &mut TargetResult, stop: &mut watch::Receiver<bool>) -> usize {
         // Links answered during the crawl need no request; the filter applies
         // to them right away. Risk routes in mode 3 are labelled, not requested.
         let mut keep: Vec<bool> = Vec::with_capacity(result.links.len());
@@ -184,9 +186,12 @@ impl Verifier {
         };
         let (answers, interrupted) =
             request_all(&self.client, limits, keys, &self.on_progress, stop).await;
+        let mut failed = 0;
         for (job, answer) in jobs.into_iter().zip(answers) {
             if let (Some(answer), Some(link)) = (answer, result.links.get_mut(job.index)) {
+                let errored = answer.is_err();
                 keep[job.index] = apply(link, answer, &self.opts.filter);
+                failed += usize::from(errored && !keep[job.index]);
             }
         }
         let mut keep = keep.into_iter();
@@ -195,6 +200,7 @@ impl Verifier {
         if interrupted {
             result.interrupted = true;
         }
+        failed
     }
 }
 
@@ -627,22 +633,40 @@ mod tests {
             .links
             .push(link(&format!("{origin}/slow.js"), LinkKind::Js));
         let client = client(std::time::Duration::from_millis(300));
-        Verifier::new(&client, opts("all"))
+        Mock::given(wiremock::matchers::path("/gone"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let mut result = TargetResult::new(format!("{origin}/"), "h");
+        result
+            .links
+            .push(link(&format!("{origin}/slow"), LinkKind::Url));
+        result
+            .links
+            .push(link(&format!("{origin}/slow.js"), LinkKind::Js));
+        let lost = Verifier::new(&client, opts("all"))
             .run(&mut result, &mut stop)
             .await;
         assert_eq!(result.links.len(), 2, "{:?}", result.links);
         for l in &result.links {
             assert_eq!((l.status.as_str(), l.size.as_str()), ("timeout", "0"));
         }
+        // Kept as `timeout`, they are no loss.
+        assert_eq!(lost, 0);
 
         let mut result = TargetResult::new(format!("{origin}/"), "h");
         result
             .links
             .push(link(&format!("{origin}/slow"), LinkKind::Url));
-        Verifier::new(&client, opts("200"))
+        result
+            .links
+            .push(link(&format!("{origin}/gone"), LinkKind::Url));
+        let lost = Verifier::new(&client, opts("200"))
             .run(&mut result, &mut stop)
             .await;
         assert!(result.links.is_empty());
+        // The timeout is a loss; the 404 is the filter's doing.
+        assert_eq!(lost, 1);
     }
 
     #[tokio::test]

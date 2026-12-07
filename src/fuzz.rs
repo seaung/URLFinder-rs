@@ -99,6 +99,8 @@ pub struct FuzzReport {
     pub candidates: usize,
     /// Requests answered.
     pub answered: usize,
+    /// Requests that failed: paths that were not looked at.
+    pub failed: usize,
     /// Entries left after removing the catch-all page.
     pub kept: usize,
     /// `candidates` was cut at [`MAX_CANDIDATES`].
@@ -212,7 +214,10 @@ impl Fuzzer {
         }
         let fuzz: &mut Vec<Link> = result.fuzz.as_mut();
         for (candidate, answer) in candidates.into_iter().zip(answers) {
-            let Some(Ok(fetched)) = answer else { continue };
+            let Some(Ok(fetched)) = answer else {
+                report.failed += usize::from(answer.is_some_and(|a| a.is_err()));
+                continue;
+            };
             report.answered += 1;
             if !self.opts.filter.accepts(fetched.status) {
                 continue;
@@ -796,6 +801,39 @@ mod tests {
         assert!(report.answered >= 3, "{report:?}");
         assert!(result.fuzz.is_empty(), "{:?}", result.fuzz);
         assert_eq!(report.kept, 0);
+    }
+
+    /// A candidate whose request failed was not looked at: it is counted,
+    /// for the status line to say so.
+    #[tokio::test]
+    async fn failed_requests_are_counted() {
+        let server = MockServer::start().await;
+        let origin = server.uri();
+        // Everything takes longer than the client will wait.
+        Mock::given(wiremock::matchers::path_regex(".+".to_string()))
+            .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(5)))
+            .mount(&server)
+            .await;
+        let client = net::Client::new(net::ClientOptions {
+            timeout: std::time::Duration::from_millis(200),
+            ..net::ClientOptions::default()
+        })
+        .unwrap();
+        let mut result = TargetResult::new(format!("{origin}/"), "h");
+        result
+            .links
+            .push(verified(&format!("{origin}/a/b/missing.js"), 404));
+        let (_tx, mut stop) = watch::channel(false);
+        let report = Fuzzer::new(&client, opts(FuzzMode::Decreasing, "200"))
+            .unwrap()
+            .run(&mut result, &format!("{origin}/"), &mut stop)
+            .await;
+        assert_eq!(
+            (report.candidates, report.answered, report.failed),
+            (3, 0, 3)
+        );
+        assert_eq!(report.kept, 0);
+        assert!(result.fuzz.is_empty() && !report.interrupted);
     }
 
     #[tokio::test]

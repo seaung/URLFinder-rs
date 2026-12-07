@@ -315,15 +315,19 @@ impl Crawler {
 
     fn process(&self, state: &mut State, done: Done) {
         let Done { task, result } = done;
-        let Ok(Parsed {
+        let parsed = match result {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                state.result.errors += 1;
+                state.result.error = Some(format!("{}: {err}", task.page));
+                return;
+            }
+        };
+        let Parsed {
             fetched,
             found,
             kind: doc_kind,
-        }) = result
-        else {
-            state.result.errors += 1;
-            return;
-        };
+        } = parsed;
         state.result.crawled += 1;
 
         // What a later `-s` verification would have requested is already known.
@@ -1287,6 +1291,28 @@ mod tests {
             .await;
         assert!(result.interrupted);
         assert_eq!(result.crawled, 1);
+    }
+
+    /// A document that could not be fetched is counted, and the last of
+    /// them kept with its reason: all a target that came back empty-handed
+    /// has to say for itself.
+    #[tokio::test]
+    async fn a_failed_document_is_counted_and_explained() {
+        // A port nothing listens on: the OS hands out the number.
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let seed = format!("http://127.0.0.1:{port}/");
+        let (_tx, mut stop) = watch::channel(false);
+        let result = crawler(thorough(), false)
+            .crawl(&seed, std::slice::from_ref(&seed), &mut stop)
+            .await;
+        assert_eq!((result.crawled, result.errors), (0, 1));
+        let error = result.error.clone().expect("the failure is remembered");
+        assert!(error.starts_with(&seed), "{error}");
+        assert!(error.contains("连接失败"), "{error}");
+        assert!(result.is_empty() && !result.interrupted);
     }
 
     #[test]

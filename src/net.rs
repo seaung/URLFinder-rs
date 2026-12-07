@@ -81,20 +81,29 @@ pub enum FetchError {
     Timeout,
     /// DNS / TCP / TLS failure.
     Connect(String),
+    /// The system had nothing left to open the connection with: no local
+    /// port (every one it may use is taken, by connections of this very
+    /// scanner sitting in TIME_WAIT), no buffer. Over in a moment, as
+    /// those expire, so [`Client::get`] tries again whatever `retries`
+    /// says.
+    Exhausted(String),
     /// Anything else (too many redirects, protocol error, ...).
     Transport(String),
 }
 
 impl FetchError {
     pub fn is_retryable(&self) -> bool {
-        matches!(self, FetchError::Timeout | FetchError::Connect(_))
+        matches!(
+            self,
+            FetchError::Timeout | FetchError::Connect(_) | FetchError::Exhausted(_)
+        )
     }
 
     /// Short label used in result columns (upstream writes "timeout").
     pub fn label(&self) -> &'static str {
         match self {
             FetchError::Timeout => "timeout",
-            FetchError::Connect(_) => "connect error",
+            FetchError::Connect(_) | FetchError::Exhausted(_) => "connect error",
             FetchError::InvalidUrl(_) => "invalid url",
             FetchError::Transport(_) => "error",
         }
@@ -106,7 +115,9 @@ impl std::fmt::Display for FetchError {
         match self {
             FetchError::InvalidUrl(u) => write!(f, "非法URL: {u}"),
             FetchError::Timeout => write!(f, "请求超时"),
-            FetchError::Connect(m) => write!(f, "连接失败: {m}"),
+            FetchError::Connect(m) | FetchError::Exhausted(m) => {
+                write!(f, "连接失败: {m}")
+            }
             FetchError::Transport(m) => write!(f, "请求失败: {m}"),
         }
     }
@@ -210,20 +221,25 @@ impl Client {
         self.redirects.lock().ok()?.get(requested).cloned()
     }
 
-    /// GET with retries on timeout / connection errors.
+    /// GET, tried again while it fails in a way another try may mend. A
+    /// timeout or a connection failure is tried `retries` times more (each
+    /// try costs a full timeout at worst); a connection the system had
+    /// nothing left for ([`FetchError::Exhausted`]) at least six times
+    /// more, whatever `retries` says: it fails at once, so trying again
+    /// costs only the pause before it.
     pub async fn get(&self, url: &str, need: Need) -> Result<Fetched, FetchError> {
-        let mut last: Option<FetchError> = None;
-        for attempt in 0..=self.opts.retries {
-            if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(150 * u64::from(attempt))).await;
-            }
-            match self.attempt(url, need).await {
+        let mut attempt = 0;
+        loop {
+            let err = match self.attempt(url, need).await {
                 Ok(fetched) => return Ok(fetched),
-                Err(e) if e.is_retryable() => last = Some(e),
-                Err(e) => return Err(e),
+                Err(err) => err,
+            };
+            if attempt >= tries_after(&err, self.opts.retries) {
+                return Err(err);
             }
+            attempt += 1;
+            tokio::time::sleep(pause(url, attempt, &err)).await;
         }
-        Err(last.unwrap_or(FetchError::Transport("no attempt".into())))
     }
 
     async fn attempt(&self, url: &str, need: Need) -> Result<Fetched, FetchError> {
@@ -315,6 +331,8 @@ impl Client {
 fn classify(e: reqwest::Error) -> FetchError {
     if e.is_timeout() {
         FetchError::Timeout
+    } else if e.is_connect() && out_of_resources(&e) {
+        FetchError::Exhausted(short_error(&e))
     } else if e.is_connect() {
         FetchError::Connect(short_error(&e))
     } else {
@@ -322,13 +340,99 @@ fn classify(e: reqwest::Error) -> FetchError {
     }
 }
 
+/// Times more a request that failed with `err` is tried, `configured`
+/// being [`ClientOptions::retries`].
+fn tries_after(err: &FetchError, configured: u8) -> u64 {
+    match err {
+        FetchError::Exhausted(_) => u64::from(configured).max(EXHAUSTED_RETRIES),
+        _ if err.is_retryable() => u64::from(configured),
+        _ => 0,
+    }
+}
+
+/// The pause before retry number `attempt` of a request that failed with
+/// `err`: longer with each retry, and not the same for two URLs, so that
+/// fifty requests refused together do not come back together.
+fn pause(url: &str, attempt: u64, err: &FetchError) -> Duration {
+    let base = match err {
+        // Only the expiry of TIME_WAIT entries ends this, a few thousand a
+        // second once it begins: wait longer each time, up to a point.
+        FetchError::Exhausted(_) => {
+            (RETRY_PAUSE_MS << attempt.saturating_sub(1).min(4)).min(EXHAUSTED_PAUSE_MS)
+        }
+        _ => RETRY_PAUSE_MS * attempt,
+    };
+    Duration::from_millis(base + u64::from(spread(url, attempt)) % base)
+}
+
+/// FNV-1a of `url` and `attempt`: a spread, not a secret.
+fn spread(url: &str, attempt: u64) -> u32 {
+    url.bytes()
+        .chain(attempt.to_le_bytes())
+        .fold(0x811c_9dc5, |hash, byte| {
+            (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+        })
+}
+
+/// Whether a failed connection had nothing to work with: no local port
+/// (`EADDRINUSE`, `EADDRNOTAVAIL`), no buffer (`ENOBUFS`). That is some
+/// way down the chain of errors.
+fn out_of_resources(e: &reqwest::Error) -> bool {
+    use std::error::Error as _;
+    let mut cause = e.source();
+    while let Some(err) = cause {
+        if let Some(io) = err.downcast_ref::<std::io::Error>() {
+            return no_resources(io);
+        }
+        cause = err.source();
+    }
+    false
+}
+
+fn no_resources(io: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    if matches!(
+        io.kind(),
+        ErrorKind::AddrInUse | ErrorKind::AddrNotAvailable | ErrorKind::OutOfMemory
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // `WSAENOBUFS` has no `ErrorKind` of its own.
+        if io.raw_os_error() == Some(10055) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Times more a connection is tried when the system had no port for it,
+/// whatever `ClientOptions::retries` says. A scanner that closes its own
+/// connections - each then sits in TIME_WAIT for two minutes - runs out of
+/// local ports under sustained load (Windows answers `os error 10048`),
+/// and that is over as the first of them expire.
+const EXHAUSTED_RETRIES: u64 = 6;
+
+/// Milliseconds to wait before a retry, times the number of the retry;
+/// doubled every time instead for a system out of ports, up to
+/// `EXHAUSTED_PAUSE_MS`.
+const RETRY_PAUSE_MS: u64 = 150;
+const EXHAUSTED_PAUSE_MS: u64 = 2000;
+
 /// reqwest errors embed the full URL; keep only the cause for compact logs.
+/// The cause of the cause, rather: hyper-util's errors read `client error
+/// (Connect)` and hold the reason - `No such host is known. (os error
+/// 11001)` - a level or two further down.
 fn short_error(e: &reqwest::Error) -> String {
     use std::error::Error as _;
-    match e.source() {
-        Some(src) => src.to_string(),
-        None => e.to_string(),
+    let mut cause = e.source();
+    while let Some(inner) = cause.and_then(|c| c.source()) {
+        cause = Some(inner);
     }
+    cause
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| e.to_string())
 }
 
 fn header_str(headers: &HeaderMap, name: HeaderName) -> Option<String> {
@@ -689,8 +793,159 @@ mod tests {
         assert_eq!(FetchError::Timeout.label(), "timeout");
         assert!(FetchError::Timeout.is_retryable());
         assert!(FetchError::Connect("refused".into()).is_retryable());
+        assert_eq!(
+            FetchError::Exhausted("10048".into()).label(),
+            "connect error"
+        );
+        assert!(FetchError::Exhausted("10048".into()).is_retryable());
         assert!(!FetchError::InvalidUrl("x".into()).is_retryable());
         assert!(!FetchError::Transport("loop".into()).is_retryable());
+    }
+
+    /// Retries are the user's for a timeout or a refused connection, and
+    /// never fewer than six for a connection the system had no port for.
+    #[test]
+    fn retries_are_decided_by_the_failure() {
+        let exhausted = FetchError::Exhausted(String::new());
+        assert_eq!(tries_after(&exhausted, 0), 6);
+        assert_eq!(tries_after(&exhausted, 2), 6);
+        assert_eq!(tries_after(&exhausted, 5), 6);
+        assert_eq!(tries_after(&exhausted, 8), 8);
+        assert_eq!(tries_after(&FetchError::Timeout, 0), 0);
+        assert_eq!(tries_after(&FetchError::Timeout, 2), 2);
+        assert_eq!(tries_after(&FetchError::Connect(String::new()), 0), 0);
+        assert_eq!(tries_after(&FetchError::Connect(String::new()), 2), 2);
+        assert_eq!(tries_after(&FetchError::InvalidUrl(String::new()), 3), 0);
+        assert_eq!(tries_after(&FetchError::Transport(String::new()), 3), 0);
+    }
+
+    /// A timeout or a refused connection is tried again after a pause that
+    /// grows with the retry; a system out of ports after one that doubles,
+    /// up to two seconds.
+    #[test]
+    fn a_pause_grows_with_the_retry_and_differs_per_url() {
+        let refused = FetchError::Connect(String::new());
+        let first = pause("http://a/1", 1, &refused);
+        let second = pause("http://a/1", 2, &refused);
+        assert!((150..300).contains(&first.as_millis()));
+        assert!((300..600).contains(&second.as_millis()));
+        assert!(pause("http://a/1", 3, &refused) >= Duration::from_millis(450));
+        assert_ne!(first, pause("http://a/2", 1, &refused));
+        assert_eq!(first, pause("http://a/1", 1, &FetchError::Timeout));
+
+        let exhausted = FetchError::Exhausted(String::new());
+        let within = |attempt, low, high| {
+            let ms = pause("http://a/1", attempt, &exhausted).as_millis();
+            assert!((low..high).contains(&ms), "retry {attempt}: {ms} ms");
+        };
+        within(1, 150, 300);
+        within(2, 300, 600);
+        within(3, 600, 1200);
+        within(4, 1200, 2400);
+        within(5, 2000, 4000);
+        within(9, 2000, 4000);
+        // Six retries: 150 + 300 + 600 + 1200 + 2000 + 2000 at the very
+        // least, before a request is given up on.
+        let total: u128 = (1..=EXHAUSTED_RETRIES)
+            .map(|attempt| pause("http://a/1", attempt, &exhausted).as_millis())
+            .sum();
+        assert!(total >= 6250, "{total}");
+    }
+
+    /// The errors a system out of ports and buffers gives, and the ones it
+    /// does not.
+    #[test]
+    fn no_port_or_buffer() {
+        use std::io::ErrorKind;
+        assert!(no_resources(&std::io::Error::new(
+            ErrorKind::AddrInUse,
+            "taken"
+        )));
+        assert!(no_resources(&std::io::Error::new(
+            ErrorKind::AddrNotAvailable,
+            "none left"
+        )));
+        assert!(no_resources(&std::io::Error::new(
+            ErrorKind::OutOfMemory,
+            "no buffer"
+        )));
+        assert!(!no_resources(&std::io::Error::new(
+            ErrorKind::ConnectionRefused,
+            "nothing there"
+        )));
+        // What Windows hands out: a local port it cannot give (`WSAEADDRINUSE`
+        // on connect, 10048), and no buffer for a socket (10055).
+        #[cfg(windows)]
+        {
+            assert!(no_resources(&std::io::Error::from_raw_os_error(10048)));
+            assert!(no_resources(&std::io::Error::from_raw_os_error(10055)));
+            assert!(!no_resources(&std::io::Error::from_raw_os_error(10061)));
+        }
+    }
+
+    /// A server that leaves one request unanswered, answers the next, and
+    /// so on: its URL and the number of requests it read.
+    fn alternating_server() -> (String, Arc<AtomicUsize>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let seen = Arc::clone(&seen);
+                std::thread::spawn(move || {
+                    // A GET has no body: whatever arrives is a whole request.
+                    let mut request = [0u8; 4096];
+                    if !stream.read(&mut request).is_ok_and(|n| n > 0) {
+                        return;
+                    }
+                    // An unanswered request keeps its connection open past
+                    // any timeout its client may have been given.
+                    if seen.fetch_add(1, Ordering::SeqCst) % 2 == 1 {
+                        let answer = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
+                                      Content-Length: 2\r\n\r\nok";
+                        let _ = stream.write_all(answer.as_bytes());
+                    } else {
+                        std::thread::sleep(Duration::from_secs(2));
+                    }
+                });
+            }
+        });
+        (url, requests)
+    }
+
+    /// A request that times out is tried again while `retries` lasts: the
+    /// try after the timeout goes through, after a pause; without
+    /// `retries` the timeout is what comes back.
+    #[tokio::test]
+    async fn a_timeout_is_tried_again_while_retries_last() {
+        let (url, requests) = alternating_server();
+        let opts = ClientOptions {
+            timeout: Duration::from_millis(100),
+            ..ClientOptions::default()
+        };
+        // The server's first request is left hanging, its second answered.
+        let retrying = Client::new(ClientOptions {
+            retries: 1,
+            ..opts.clone()
+        })
+        .unwrap();
+        let started = Instant::now();
+        let fetched = retrying.get(&url, Need::Body).await.unwrap();
+        assert_eq!((fetched.status, fetched.body.as_slice()), (200, &b"ok"[..]));
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        // A timeout, then the pause before the retry.
+        assert!(started.elapsed() >= Duration::from_millis(250));
+
+        // The third request hangs again, and nothing asks a fourth time.
+        let plain = Client::new(opts).unwrap();
+        assert_eq!(
+            plain.get(&url, Need::Body).await.unwrap_err(),
+            FetchError::Timeout
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]
