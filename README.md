@@ -18,7 +18,7 @@
 - **域名归类**：主组 / Other 按公共后缀列表取可注册域名判断（`www.example.com.cn` → `example.com.cn`，不再像上游那样截成 `com.cn`），报告的 Domain 段把同一域名下的子域名和端口归为一组。
 - **输出**：控制台报告（按状态着色）、`--urls-only` 纯列表、`-o` 导出 JSON / CSV / HTML / TXT。结果走 stdout，banner / 状态 / 进度走 stderr，重定向和管道不受干扰。
 - **网络**：rustls（不依赖系统 OpenSSL）、HTTP/2、gzip / br / deflate、`-x` 代理、`-H` 自定义请求头、`--retry` 重试、`--host-concurrency` 单主机限速、`--max-body` 体积上限。
-- **体验**：Ctrl+C 优雅停止并输出已有结果、`--completion` 生成 shell 补全、Windows 控制台直接显示中文、明确的退出码。
+- **体验**：Ctrl+C 优雅停止并输出已有结果（连按两次立即结束，退出码始终是 130）、`--completion` 生成 shell 补全、Windows 控制台直接显示中文、明确的退出码、收尾干净（见「开发」）。
 
 ## 安装
 
@@ -79,10 +79,10 @@ urlfinder-rs -u https://example.com --passive -s all   # 并入 Wayback Machine 
 | `-x, --proxy <PROXY>` | 代理，格式 `http://username:password@127.0.0.1:8809` |
 | `-z, --fuzz <FUZZ>` | 对 404 链接进行 fuzz（只对主域名下的链接生效，需要与 `-s` 一起使用）：`1` 目录递减 / `2` 两级目录组合 / `3` 三级目录组合 |
 | `-H, --header <NAME: VALUE>` | 附加请求头，可重复（同名时覆盖 `-a` / `-c` 与配置文件） |
-| `--retry <N>` | 请求失败（超时 / 连接错误）后的重试次数，默认 0 |
+| `--retry <N>` | 请求失败（超时 / 连接错误）后的重试次数，默认 0。本机临时没有可用端口的连接失败（Windows 的 `os error 10048`）不受它限制，总会自动重试，见「开发」 |
 | `--verify-tls` | 校验 TLS 证书（默认不校验，与上游一致） |
 | `--host-concurrency <N>` | 单个主机的并发请求上限（默认与 `-t` 相同） |
-| `-v, --verbose` | 输出详细信息：配置来源、各目标失败的请求数 |
+| `-v, --verbose` | 输出详细信息：配置来源、各阶段的请求数。有请求失败时，不带 `-v` 也会在 `Spider OK` / `Validate OK` / `Fuzz OK` 后面标出失败数 |
 | `--urls-only` | 只输出 URL 列表（每行一个），便于交给其他工具 |
 | `--no-color` / `--no-banner` / `--no-progress` | 关闭颜色 / banner / 进度条 |
 | `--no-extra-rules` | 只用上游的规则提取：关闭 DOM 解析、启发式匹配、source map 扫描和敏感信息规则包，结果集与上游一致（由差分测试保证，只少掉上游的无效链接） |
@@ -128,7 +128,7 @@ urlfinder-rs -u https://example.com --passive -s all   # 并入 Wayback Machine 
 - **stdout 只有结果**：控制台报告、`--urls-only` 的 URL 列表，或 `-o` 写出的每个文件的 `NJS + MURL --> 路径`。`Target URL:`、`Spider OK`、`Start N Validate...`、进度条和 banner 都在 stderr，`urlfinder-rs -u example.com > out.txt` 得到的是干净的结果。
 - **`-o`**：给目录时导出四种格式到 `<目录>/<站点>/<站点>.{json,csv,html,txt}`；给文件名时只导出那一种。JSON 的键与上游一致：`domain` / `fuzz` / `info` / `js` / `jsOther` / `url` / `urlOther`（`-d` 时没有 `*Other`）。`--urls-only` 优先于 `-o`。
 - **`-f`** 每个目标一份结果，之间用一行 `----------------------------------------` 分隔；**`-ff`** 把所有目标合并成一份。
-- **Domain 段按子域名分组**：主机按公共后缀列表下的可注册域名归类。一个域名下有多个主机时，先给一行 `域名 (数量)`，主机缩进列在下面；只有一个主机的域名和上游一样单独成行。`N Domain` 的计数仍是主机数。控制台和 txt 报告如此，html 报告的 Domains 表分 `Domain` / `Host` 两列（每个主机一行）；csv / json 保持上游的平铺列表。
+- **Domain 段按子域名分组**：主机按公共后缀列表下的可注册域名归类。一个域名下有多个主机时，先给一行 `域名 (数量)`，主机缩进列在下面；只有一个主机的域名和上游一样单独成行。`N Domain` 的计数仍是主机数。控制台和 txt 报告如此，html 报告的 Domains 表分 `Domain` / `Host` 两列（每个主机一行，同一域名的主机归在同一个 Domain 单元格下）；csv / json 保持上游的平铺列表。
 
   ```text
   4 Domain
@@ -138,6 +138,8 @@ urlfinder-rs -u https://example.com --passive -s all   # 并入 Wayback Machine 
       example.com
   cdn.other.net
   ```
+
+- **HTML 报告**：单文件，不加载任何外部资源。标题栏带筛选框（按 `/` 聚焦，`Esc` 清空）：输入即隐藏不匹配的行，各段计数变成 `匹配 / 总数`；每行的值旁有「复制」，卡片的标题栏可以折叠、也能「复制全部」；跟随系统的深色模式。禁用 JavaScript 时就是原来的静态表格——页面上唯一的脚本是编译进程序的常量，站点内容永远不会写进去。
 
 - 管道被关闭（如 `| head`）时静默结束，不会因写入失败报错。
 
@@ -250,13 +252,16 @@ async fn main() -> anyhow::Result<()> {
 ## 开发
 
 ```bash
-cargo test            # 单元测试 + 对本地 mock 服务器的端到端测试
+cargo test            # 单元测试 + 对本地 mock 服务器的端到端测试 + 模糊测试
 cargo clippy --all-targets
 cargo fmt --all -- --check
 
 # 与上游的差分测试：需要用 Go 装的上游二进制，没有设置时自动跳过
 go install github.com/pingc0y/URLFinder@master
 URLFINDER_UPSTREAM=<GOPATH>/bin/URLFinder cargo test --test upstream_diff -- --nocapture
+
+# 与上游的基准：100 个本地 mock 站点，同样的目标文件喂给两个工具，只认 release 构建
+URLFINDER_UPSTREAM=<GOPATH>/bin/URLFinder cargo test --release --test benchmark -- --ignored --nocapture
 ```
 
 差分测试（`tests/upstream_diff.rs`）用两个本地 mock 服务器搭出 5 组离线夹具——相对路径、SPA、GBK、source map、带端口与协议相对的绝对链接——各跑 6 组参数（`-m 1/2/3`、`-s all`、`-z`、`-d`），逐条比较两边 JSON 里的链接：
@@ -266,6 +271,16 @@ URLFINDER_UPSTREAM=<GOPATH>/bin/URLFinder cargo test --test upstream_diff -- --n
 - `-s` 验证：两边都列出的链接，状态码与大小相同。
 
 多出来的链接只打印、不断言，那正是扩展的意义。设置 `URLFINDER_DIFF_OUT=<目录>` 可把两边每次运行的 JSON 报告保留下来对照。
+
+模糊测试（`tests/fuzz.rs`）不依赖外部框架：一个固定种子的生成器把随机拼出来的 URL、文档、规则和配置喂给纯函数部分——解析不出错、解析出的 URL 一定合法、站点内容在报告里只能是文本。默认每个用例 1000 个种子，`URLFINDER_FUZZ_ITERS=<n>` 加量，失败信息会给出种子，`URLFINDER_FUZZ_SEED=<n>` 可复现。
+
+基准（`tests/benchmark.rs`）对三组配置（默认 `-m 1`、`-s all -m 2`、`--no-extra-rules`）各跑 `-f` 和 `-ff`，每个 5 次取最快的一次，断言耗时不超过上游的 1/3、峰值内存低于 500 MB，并要求两边都报告了链接、每次运行的链接数一致。结果见 [docs/ROADMAP.md](docs/ROADMAP.md) 的「验收标准」。
+
+退出、收尾与连接：
+
+- `-f` 的每个目标使用自己的连接池：目标结束后连接随之关闭，而不是留在整个运行共用的池里等到结束——上千个目标的运行不会同时挂着上万个套接字，结果输出之后的收尾也只剩最后一个目标的连接。
+- 本机临时没有可用端口的连接失败会自动重试，与 `--retry` 无关。扫描器自己关闭的每条连接都要在 TIME_WAIT 里待两分钟，连续大量扫描（Windows 默认只有 16384 个动态端口）会把它们用完，`connect` 立刻返回 `os error 10048`；重试至少 6 次，等待逐次翻倍（150 ms 起、最长 2 s），只在真的没端口时付出这个代价，第一批 TIME_WAIT 到期后就好了。重试后仍失败的请求不再静默：`Spider OK (3 failed)`、`Validate OK (2 failed)`、`Fuzz OK (1 failed)` 不带 `-v` 也显示，一无所获的目标给出最后一个失败请求的原因。stdout 和退出码不变。
+- `main` 先关掉 tokio 运行时（工作线程全部结束）再退出。带着还活着的网络线程直接 `process::exit`，在装有网络管控类软件的机器上可能在进程拆卸时崩溃（Windows 事件日志里的故障模块是它注入的 DLL）。运行时关闭期间仍持有一个 Ctrl+C 监听者：tokio 的处理器在没有监听者时会把按键交还给系统默认处理器，那会让退出码变成 `STATUS_CONTROL_C_EXIT` 而不是 130。
 
 开发计划见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
