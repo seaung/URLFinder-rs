@@ -25,7 +25,7 @@ pub enum Need {
     Meta,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientOptions {
     pub timeout: Duration,
     pub connect_timeout: Duration,
@@ -195,6 +195,14 @@ impl Client {
         let mut opts = self.opts.clone();
         opts.timeout = timeout;
         Client::new(opts)
+    }
+
+    /// The same client (proxy, headers, TLS policy, timeouts) over a new,
+    /// empty connection pool. A run over many targets gives every target a
+    /// client of its own: the connections a target opens go when the target
+    /// is over, instead of idling in the pool of the whole run.
+    pub fn with_new_pool(&self) -> anyhow::Result<Client> {
+        Client::new(self.opts.clone())
     }
 
     /// Final URL recorded for a redirected request, if any.
@@ -568,6 +576,8 @@ pub async fn normalize_target(client: &Client, input: &str) -> Result<String, St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
@@ -840,6 +850,65 @@ mod tests {
                 .await
                 .unwrap_err(),
             "无法识别协议(http/https),请填写完整URL"
+        );
+    }
+
+    /// A server that keeps every connection open for the next request and
+    /// counts the connections it got: its URL and the count.
+    fn counting_server() -> (String, Arc<AtomicUsize>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&count);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                seen.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    // A GET has no body: whatever arrives is a whole request.
+                    let mut request = [0u8; 4096];
+                    while stream.read(&mut request).is_ok_and(|n| n > 0) {
+                        let answer = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
+                                      Content-Length: 2\r\n\r\nok";
+                        if stream.write_all(answer.as_bytes()).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (url, count)
+    }
+
+    /// A client over a new pool keeps nothing of the old one: a connection
+    /// is reused within a pool and opened again for another.
+    #[tokio::test]
+    async fn a_new_pool_opens_its_own_connections() {
+        let (url, connections) = counting_server();
+        let client = Client::new(ClientOptions::default()).unwrap();
+        client.get(&url, Need::Body).await.unwrap();
+        client.get(&url, Need::Body).await.unwrap();
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            1,
+            "reused within a pool"
+        );
+
+        let target = client.with_new_pool().unwrap();
+        assert_eq!(target.options(), client.options(), "the same options");
+        target.get(&url, Need::Body).await.unwrap();
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            2,
+            "the new pool borrows no connection of the old one"
+        );
+        client.get(&url, Need::Body).await.unwrap();
+        target.get(&url, Need::Body).await.unwrap();
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            2,
+            "each keeps to its own"
         );
     }
 }

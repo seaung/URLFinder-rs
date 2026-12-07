@@ -186,6 +186,22 @@ impl Crawler {
         self
     }
 
+    /// The same crawler (rules, options, progress callback) over another
+    /// client: a target gets a client of its own, so the connections it
+    /// opens go when the target is over.
+    pub fn with_client(self, client: net::Client) -> Self {
+        Crawler {
+            shared: Arc::new(Shared {
+                client,
+                rules: Arc::clone(&self.shared.rules),
+                extra: self.shared.extra,
+            }),
+            opts: self.opts,
+            only: self.only,
+            on_progress: self.on_progress,
+        }
+    }
+
     pub fn options(&self) -> &CrawlOptions {
         &self.opts
     }

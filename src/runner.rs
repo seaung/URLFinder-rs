@@ -9,15 +9,19 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
+use std::future::Future;
 use std::io::{IsTerminal, Read, Write};
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+use std::thread;
 use std::time::Duration;
 
 use clap::error::ErrorKind;
 use indicatif::{ProgressBar, ProgressStyle};
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use urlfinder_rs::config::{self, Config};
 use urlfinder_rs::crawler::{CrawlOptions, CrawlProgress, Crawler, ProgressCallback};
 use urlfinder_rs::fuzz::{self, FuzzMode, FuzzOptions, Fuzzer};
@@ -48,8 +52,46 @@ const SEPARATOR: &str = "----------------------------------------";
 /// Request timeout of the archive's CDX API: a slower service than a target.
 const CDX_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Run with `args` (without the program name); the value is the exit code.
-pub async fn run<I>(args: I) -> i32
+/// What [`run`] comes back with: the exit code, and what has to outlive it.
+pub struct Outcome {
+    /// The exit code.
+    pub code: i32,
+    /// The run's Ctrl+C listener ([`held_ctrl_c`]), for the caller to keep
+    /// until the process has exited. `None` when none could be registered -
+    /// a Ctrl+C then ends the process as it would without one - or when
+    /// nothing was run that needed it (`-h`, a parameter error).
+    pub held: Option<Held>,
+}
+
+/// A Ctrl+C listener that is registered and never awaited.
+pub type Held = Pin<Box<dyn Future<Output = std::io::Result<()>>>>;
+
+/// The listener a run holds from its first request to the exit of the
+/// process. It completes nothing; it is there for the handler's sake. On
+/// Windows, tokio's console handler hands a Ctrl+C on to the system's
+/// default handler whenever nobody listens - which ends the process with
+/// STATUS_CONTROL_C_EXIT in place of the exit code - and nobody listens
+/// between the first press and the moment the listener for the second is
+/// registered, nor after the second press, while the files of `-o` are
+/// still being written. A press that arrives then is swallowed here. The
+/// listener is registered when the run starts and not before: a Ctrl+C
+/// during the start-up still ends the process, as it does for any program.
+fn held_ctrl_c() -> Option<Held> {
+    let mut listener: Held = Box::pin(tokio::signal::ctrl_c());
+    // Polled once, it is registered; it stays pending for good, and the
+    // waker it was given is never woken.
+    match listener
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+    {
+        Poll::Pending => Some(listener),
+        Poll::Ready(_) => None,
+    }
+}
+
+/// Run with `args` (without the program name); what comes back is the exit
+/// code and the Ctrl+C listener the caller keeps until the process is gone.
+pub async fn run<I>(args: I) -> Outcome
 where
     I: IntoIterator<Item = OsString>,
 {
@@ -64,26 +106,38 @@ where
             print_banner(on("--no-banner"), on("--no-color"));
             let _ = err.print();
             let _ = std::io::stdout().flush();
-            return OK;
+            return Outcome::ended(OK);
         }
         Err(err) => err.exit(),
     };
     if let Some(shell) = &cli.completion {
         return match cli.completion(shell) {
-            Ok(script) if emit(&script) => OK,
-            Ok(_) => ERROR,
+            Ok(script) if emit(&script) => Outcome::ended(OK),
+            Ok(_) => Outcome::ended(ERROR),
             Err(err) => {
                 eprintln!("{err}");
-                ERROR
+                Outcome::ended(ERROR)
             }
         };
     }
     let ui = Ui::new(&cli);
     print_banner(cli.no_banner, cli.no_color);
     match Job::build(&cli, &ui) {
-        Ok(Some(job)) => job.execute().await,
-        Ok(None) => OK,
-        Err(code) => code,
+        Ok(Some(job)) => {
+            // A listener from here to the exit, whatever the run comes to.
+            let held = held_ctrl_c();
+            let code = job.execute().await;
+            Outcome { code, held }
+        }
+        Ok(None) => Outcome::ended(OK),
+        Err(code) => Outcome::ended(code),
+    }
+}
+
+impl Outcome {
+    /// A run that ended before it needed a listener.
+    fn ended(code: i32) -> Outcome {
+        Outcome { code, held: None }
     }
 }
 
@@ -259,9 +313,100 @@ struct PassiveStep {
     client: net::Client,
 }
 
+/// The HTTP side of one target: a client of its own, and the crawler and
+/// archive client made from it. The connections a target opens go with its
+/// session when the target is over, instead of idling in the pool of the
+/// whole run: a run over a thousand targets never holds a thousand targets'
+/// connections open.
+struct Session {
+    client: net::Client,
+    crawler: Crawler,
+    passive: Option<PassiveStep>,
+}
+
+/// A page of `-o`, in the order the run produced it.
+enum Page {
+    /// One target's report, in every destination format.
+    Files {
+        report: Box<Report>,
+        target: String,
+        generated: String,
+        site: String,
+    },
+    /// The rule between the results of `-f`.
+    Separator,
+}
+
+/// `-o` in a thread of its own: the files of one target are written while
+/// the next one is crawled, which they used to hold up for a few
+/// milliseconds each. What stdout gets goes through the same channel, so
+/// it keeps its order and stays exact: a file is named once it is written,
+/// a failed one is not named, and the rule follows the target's files.
+struct Writer {
+    tx: mpsc::Sender<Page>,
+    /// stdout is gone (`| head`).
+    gone: Arc<AtomicBool>,
+    handle: thread::JoinHandle<usize>,
+}
+
+impl Writer {
+    fn new(o: String, tool: String) -> Writer {
+        let (tx, rx) = mpsc::channel::<Page>();
+        let gone = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&gone);
+        let handle = thread::spawn(move || {
+            let mut failed = 0;
+            for page in rx {
+                match page {
+                    Page::Files {
+                        report,
+                        target,
+                        generated,
+                        site,
+                    } => {
+                        let meta = ReportMeta {
+                            target: &target,
+                            tool: &tool,
+                            generated: &generated,
+                        };
+                        failed += write_files(&report, &meta, &o, &site);
+                    }
+                    Page::Separator => {
+                        if !emit(&format!("{SEPARATOR}\n")) {
+                            flag.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            failed
+        });
+        Writer { tx, gone, handle }
+    }
+
+    fn page(&self, page: Page) {
+        // A writer that is gone (it panicked, and said so) loses the page:
+        // `finish` turns that into a failed run.
+        let _ = self.tx.send(page);
+    }
+
+    fn stdout_gone(&self) -> bool {
+        self.gone.load(Ordering::Relaxed)
+    }
+
+    /// Wait for the files; the count that could not be written.
+    fn finish(self) -> usize {
+        // Closing the channel ends the writer's loop once it is through.
+        drop(self.tx);
+        self.handle.join().unwrap_or(1)
+    }
+}
+
 /// A run ready to go: everything the targets share.
 struct Job {
+    /// The run's client: every target gets one over a pool of its own
+    /// ([`Job::session`]).
     client: net::Client,
+    /// The run's crawler; a session gets it over the target's client.
     crawler: Crawler,
     /// The rules the crawler was given, for `--passive`.
     rules: Arc<RuleSet>,
@@ -277,16 +422,16 @@ struct Job {
     status: Option<StatusFilter>,
     /// `-z`
     fuzz: Option<FuzzMode>,
-    /// `--passive`
+    /// `--passive`: the archive asked after every crawl, with a client of its
+    /// own timeout; a session gets it over the target's pool.
     passive: Option<PassiveStep>,
     /// `--unique`
     unique: bool,
     /// `-d`: the pattern and the compiled rule.
     only: Option<(String, Rule)>,
-    /// `-o`
-    output: Option<String>,
+    /// `-o`, unless `--urls-only` puts the list on stdout.
+    writer: Option<Writer>,
     urls_only: bool,
-    tool: String,
     targets: Vec<String>,
     layout: Layout,
     ui: Ui,
@@ -443,12 +588,14 @@ impl Job {
             passive,
             unique: cli.unique,
             only,
-            output: cli
-                .output
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned()),
+            writer: match (&cli.output, cli.urls_only) {
+                (Some(path), false) => Some(Writer::new(
+                    path.to_string_lossy().into_owned(),
+                    format!("URLFinder-rs {}", env!("CARGO_PKG_VERSION")),
+                )),
+                _ => None,
+            },
             urls_only: cli.urls_only,
-            tool: format!("URLFinder-rs {}", env!("CARGO_PKG_VERSION")),
             targets,
             layout,
             ui: ui.clone(),
@@ -461,49 +608,99 @@ impl Job {
         }))
     }
 
-    async fn execute(mut self) -> i32 {
-        // The first Ctrl+C ends the run gracefully, a second one ends it now.
-        let (stop_tx, mut stop) = watch::channel(false);
+    /// The HTTP side of one target: the run's client, crawler and archive
+    /// client over pools of their own.
+    fn session(&self) -> anyhow::Result<Session> {
+        let client = self.client.with_new_pool()?;
+        Ok(Session {
+            crawler: self.crawler.clone().with_client(client.clone()),
+            passive: match &self.passive {
+                Some(step) => Some(PassiveStep {
+                    wayback: step.wayback.clone(),
+                    client: step.client.with_new_pool()?,
+                }),
+                None => None,
+            },
+            client,
+        })
+    }
+
+    async fn execute(self) -> i32 {
+        // The first Ctrl+C ends the run gracefully, a second one ends it now,
+        // dropping `scan_all` where it stands. Both leave through `run`, the
+        // program's one exit, which shuts the runtime down first.
+        let (stop_tx, stop) = watch::channel(false);
+        let again = Arc::new(Notify::new());
+        let pressed = again.clone();
         tokio::spawn(async move {
-            let pressed = tokio::signal::ctrl_c().await.is_ok();
-            if pressed && stop_tx.send(true).is_ok() && tokio::signal::ctrl_c().await.is_ok() {
-                crate::console::restore();
-                std::process::exit(INTERRUPTED);
+            if tokio::signal::ctrl_c().await.is_ok()
+                && stop_tx.send(true).is_ok()
+                && tokio::signal::ctrl_c().await.is_ok()
+            {
+                pressed.notify_one();
             }
         });
+        self.until_stopped(stop, &again).await
+    }
 
+    /// The run of [`scan_all`](Self::scan_all), cut short by the second
+    /// Ctrl+C: what comes first decides the exit code.
+    async fn until_stopped(mut self, mut stop: watch::Receiver<bool>, again: &Notify) -> i32 {
+        tokio::select! {
+            // A run that is over is not cut short by a press that came late.
+            biased;
+            code = self.scan_all(&mut stop) => code,
+            _ = again.notified() => INTERRUPTED,
+        }
+    }
+
+    /// The targets in the layout asked for, and the exit code they add up to.
+    async fn scan_all(&mut self, stop: &mut watch::Receiver<bool>) -> i32 {
         if self.layout == Layout::Merged {
             let seeds = self.seeds().await;
             if !seeds.is_empty() {
-                let result = self.scan(seeds[0].as_str(), &seeds, &mut stop).await;
-                self.report(&result);
+                match self.session() {
+                    Ok(session) => {
+                        let result = self.scan(&session, seeds[0].as_str(), &seeds, stop).await;
+                        self.report(&result);
+                    }
+                    Err(err) => {
+                        self.ui.status(format!("HTTP 客户端初始化失败: {err:#}"));
+                        self.failures += 1;
+                    }
+                }
             }
         } else {
             for index in 0..self.targets.len() {
-                if *stop.borrow() {
+                if *stop.borrow() || self.stdout_gone() {
                     break;
                 }
                 let input = self.targets[index].clone();
-                match net::normalize_target(&self.client, &input).await {
-                    Ok(target) => {
-                        self.ui.status(format!("Target URL: {target}"));
-                        let result = self
-                            .scan(&target, std::slice::from_ref(&target), &mut stop)
-                            .await;
-                        // No stdout left (`| head`): nothing more to show.
-                        if !self.report(&result) {
-                            break;
-                        }
-                    }
+                match self.one(&input, stop).await {
+                    Ok(true) => {}
+                    // No stdout left (`| head`): nothing more to show.
+                    Ok(false) => break,
                     Err(err) => {
                         self.ui.status(format!("目标 {input}: {err}"));
                         self.failures += 1;
                     }
                 }
-                if self.layout == Layout::Separate && !emit(&format!("{SEPARATOR}\n")) {
-                    break;
+                if self.layout == Layout::Separate {
+                    match self.writer.as_ref() {
+                        // Through the writer, after the target's files.
+                        Some(writer) => writer.page(Page::Separator),
+                        None => {
+                            if !emit(&format!("{SEPARATOR}\n")) {
+                                break;
+                            }
+                        }
+                    }
                 }
             }
+        }
+        // The files of `-o` are waited for: they decide the exit code.
+        if let Some(writer) = self.writer.take() {
+            self.failures += writer.finish();
         }
         if *stop.borrow() {
             INTERRUPTED
@@ -514,11 +711,31 @@ impl Job {
         }
     }
 
+    /// One target of the separate layout: found, scanned and reported over a
+    /// session of its own, which goes with it. `Err`: what could not be done.
+    /// `Ok(false)`: no stdout left (`| head`).
+    async fn one(&mut self, input: &str, stop: &mut watch::Receiver<bool>) -> Result<bool, String> {
+        let session = self
+            .session()
+            .map_err(|err| format!("HTTP 客户端初始化失败: {err:#}"))?;
+        let target = net::normalize_target(&session.client, input).await?;
+        self.ui.status(format!("Target URL: {target}"));
+        let result = self
+            .scan(&session, &target, std::slice::from_ref(&target), stop)
+            .await;
+        Ok(self.report(&result))
+    }
+
     /// `-ff`: the targets with their protocol found, each announced.
     async fn seeds(&mut self) -> Vec<String> {
         let mut seeds = Vec::new();
         for input in self.targets.clone() {
-            match net::normalize_target(&self.client, &input).await {
+            // A client of the target's own: the probe's connection goes with it.
+            let found = match self.client.with_new_pool() {
+                Ok(client) => net::normalize_target(&client, &input).await,
+                Err(err) => Err(format!("HTTP 客户端初始化失败: {err:#}")),
+            };
+            match found {
                 Ok(target) => {
                     self.ui.status(format!("Target URL: {target}"));
                     seeds.push(target);
@@ -537,12 +754,13 @@ impl Job {
     /// verified, with `-z` the directories fuzzed afterwards.
     async fn scan(
         &self,
+        session: &Session,
         target: &str,
         seeds: &[String],
         stop: &mut watch::Receiver<bool>,
     ) -> TargetResult {
         let progress = Progress::new(&self.ui, "Spider");
-        let crawler = self.crawler.clone().with_progress(progress.crawl());
+        let crawler = session.crawler.clone().with_progress(progress.crawl());
         let mut result = crawler.crawl(target, seeds, stop).await;
         progress.finish();
         let detail = if self.ui.verbose {
@@ -554,7 +772,7 @@ impl Job {
         if result.interrupted || *stop.borrow() {
             return result;
         }
-        if let Some(step) = &self.passive {
+        if let Some(step) = &session.passive {
             self.collect_archived(step, seeds, &mut result, stop).await;
             if result.interrupted || *stop.borrow() {
                 return result;
@@ -581,7 +799,7 @@ impl Job {
             host_concurrency: self.host_concurrency,
         };
         Verifier::new(
-            &self.client,
+            &session.client,
             VerifyOptions {
                 filter: filter.clone(),
                 mode: self.mode,
@@ -610,7 +828,7 @@ impl Job {
                 only: self.crawler.options().only.clone(),
                 limits,
             };
-            match Fuzzer::new(&self.client, opts) {
+            match Fuzzer::new(&session.client, opts) {
                 Ok(fuzzer) => {
                     let fuzzed = fuzzer
                         .with_progress(progress.steps())
@@ -712,7 +930,8 @@ impl Job {
         }
     }
 
-    /// Print the result, or write it with `-o`. `false`: stdout is gone.
+    /// Print the result, or hand it to the `-o` writer. `false`: stdout is
+    /// gone.
     fn report(&mut self, result: &TargetResult) -> bool {
         if result.is_empty() {
             self.ui.status("未获取到数据");
@@ -730,24 +949,22 @@ impl Job {
                 only,
             },
         );
-        match self.output.as_deref() {
-            Some(o) if !self.urls_only => {
-                let generated = output::utc_now();
-                let meta = ReportMeta {
-                    target: &result.target,
-                    tool: &self.tool,
-                    generated: &generated,
-                };
-                let site =
-                    urlx::host_with_port(&result.target).unwrap_or_else(|| result.host.clone());
-                self.failures += write_files(&report, &meta, o, &site);
-                true
-            }
-            _ => {
-                let text = output::render_console(&report, &self.out_style, self.urls_only);
-                emit(&text)
-            }
-        }
+        let Some(writer) = self.writer.as_ref() else {
+            let text = output::render_console(&report, &self.out_style, self.urls_only);
+            return emit(&text);
+        };
+        writer.page(Page::Files {
+            report: Box::new(report),
+            target: result.target.clone(),
+            generated: output::utc_now(),
+            site: urlx::host_with_port(&result.target).unwrap_or_else(|| result.host.clone()),
+        });
+        true
+    }
+
+    /// `-o`: whether the writer found stdout gone.
+    fn stdout_gone(&self) -> bool {
+        self.writer.as_ref().is_some_and(Writer::stdout_gone)
     }
 }
 
@@ -956,6 +1173,53 @@ mod tests {
         assert!(job.passive.is_none());
     }
 
+    /// A session is the run's client, crawler and archive client over pools
+    /// of their own.
+    #[test]
+    fn a_session_is_the_run_over_pools_of_its_own() {
+        let job = build(&["-u", "http://a.com", "--passive"])
+            .unwrap()
+            .unwrap();
+        let session = job.session().unwrap();
+        assert_eq!(session.client.options(), job.client.options());
+        assert_eq!(session.crawler.options().max, job.crawler.options().max);
+        let step = session.passive.as_ref().unwrap();
+        assert_eq!(
+            step.wayback.address(),
+            job.passive.as_ref().unwrap().wayback.address()
+        );
+        assert_eq!(step.client.options().timeout, CDX_TIMEOUT);
+
+        let job = build(&["-u", "http://a.com"]).unwrap().unwrap();
+        assert!(job.session().unwrap().passive.is_none());
+    }
+
+    /// `run` comes back with the Ctrl+C listener of a run, for `main` to
+    /// keep until the exit; what ended before a run started has none.
+    #[tokio::test]
+    async fn a_run_comes_back_with_the_listener_main_keeps() {
+        let help = run(["-h", "--no-banner"].map(OsString::from)).await;
+        assert_eq!((help.code, help.held.is_some()), (OK, false));
+        // A port nothing listens on: the run gets as far as asking.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let job = run([
+            OsString::from("-u"),
+            format!("http://127.0.0.1:{port}/").into(),
+            OsString::from("--no-banner"),
+        ]
+        .into_iter())
+        .await;
+        assert!(
+            job.held.is_some(),
+            "the listener of a run, code {}",
+            job.code
+        );
+    }
+
     #[test]
     fn flags_merge_over_the_config() {
         let job = build(&[
@@ -1105,5 +1369,72 @@ mod tests {
             4
         );
         assert_eq!(fs::read_to_string(&blocked).unwrap(), "x");
+    }
+
+    /// A server on localhost: asked for every path and logged, it answers
+    /// `body` to each request, or holds the connection without an answer
+    /// (`body` is `None`). Its URL and the log of paths asked for.
+    fn serve(body: Option<&'static str>) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&asked);
+        thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut request = [0u8; 4096];
+                let n = stream.read(&mut request).unwrap_or(0);
+                let path = String::from_utf8_lossy(&request[..n])
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_string();
+                log.lock().unwrap().push(path);
+                if let Some(body) = body {
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(answer.as_bytes());
+                } else {
+                    held.push(stream);
+                }
+            }
+        });
+        (url, asked)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_press_ends_the_run_and_a_second_one_ends_it_now() {
+        // The first press: what is in hand is reported, nothing more is asked
+        // for, and the exit code says the run was stopped.
+        let (url, asked) = serve(Some(
+            r#"<html><body><a href="/next">Next</a><a href="/app.js">App</a></body></html>"#,
+        ));
+        let job = build(&["-u", &url, "--no-banner"]).unwrap().unwrap();
+        let (_, pressed) = watch::channel(true);
+        let started = std::time::Instant::now();
+        assert_eq!(
+            job.until_stopped(pressed, &Notify::new()).await,
+            INTERRUPTED
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let asked = asked.lock().unwrap().clone();
+        assert!(asked.iter().all(|path| path == "/"), "{asked:?}");
+
+        // The second press: the run ends where it stands, even while a server
+        // that never answers holds the request.
+        let (url, _) = serve(None);
+        let job = build(&["-u", &url, "--timeout", "30", "--no-banner"])
+            .unwrap()
+            .unwrap();
+        let (_, stop) = watch::channel(false);
+        let again = Arc::new(Notify::new());
+        again.notify_one();
+        let started = std::time::Instant::now();
+        assert_eq!(job.until_stopped(stop, &again).await, INTERRUPTED);
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }
