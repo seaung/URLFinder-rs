@@ -186,7 +186,8 @@ async fn subdomains_are_grouped_in_the_reports() {
     assert!(report.contains(&grouped), "{report}");
 
     // The text file holds the same section, the HTML table a column per
-    // domain and host; CSV and JSON keep upstream's flat list.
+    // domain and host, a domain with several hosts named once over their
+    // rows; CSV and JSON keep upstream's flat list.
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let out = run(&["-u", &url, "-o", root.to_str().unwrap(), "--no-banner"]);
@@ -200,10 +201,10 @@ async fn subdomains_are_grouped_in_the_reports() {
     assert!(
         read("html").contains(&format!(
             "<th>Domain</th><th>Host</th></tr></thead><tbody>\
-             <tr><td>127.0.0.1</td><td>127.0.0.1:{here}</td></tr>\n\
-             <tr><td>127.0.0.1</td><td>127.0.0.1:{there}</td></tr>\n\
-             <tr><td>other.io</td><td>www.other.io</td></tr>\n\
-             <tr><td>other.io</td><td>other.io</td></tr>\n"
+             <tr><td rowspan=\"2\" class=\"group\">127.0.0.1</td><td>127.0.0.1:{here}</td></tr>\n\
+             <tr><td>127.0.0.1:{there}</td></tr>\n\
+             <tr><td rowspan=\"2\" class=\"group\">other.io</td><td>www.other.io</td></tr>\n\
+             <tr><td>other.io</td></tr>\n"
         )),
         "{}",
         read("html")

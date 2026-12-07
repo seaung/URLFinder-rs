@@ -4,7 +4,10 @@
 //!
 //! Everything on the page comes from the scanned site, so every value is
 //! escaped and only `http` / `https` values become links (upstream also
-//! links whatever else it found, a `javascript:` URL included).
+//! links whatever else it found, a `javascript:` URL included). The one
+//! script on the page is a constant ([`PAGE_SCRIPT`]): no value of the site
+//! is ever written into it. It adds the filter box, copy buttons and the
+//! folding of cards; without JavaScript the page is the plain report.
 
 use std::fmt::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -23,6 +26,19 @@ pub struct ReportMeta<'a> {
     pub generated: &'a str,
 }
 
+/// The page's controls, a last row of the title bar. Hidden until
+/// [`PAGE_SCRIPT`] shows them, so a browser without JavaScript sees the
+/// report as it always was.
+const TOOLS: &str = concat!(
+    "<div class=\"tools\" hidden>",
+    "<input type=\"search\" id=\"filter\" autocomplete=\"off\" aria-label=\"筛选结果\"",
+    " placeholder=\"筛选 URL、标题、来源、域名…（按 / 聚焦，Esc 清空）\">",
+    "<span id=\"matches\" aria-live=\"polite\"></span>",
+    "<button type=\"button\" class=\"tool\" id=\"unfold\">全部展开</button>",
+    "<button type=\"button\" class=\"tool\" id=\"fold\">全部折叠</button>",
+    "</div>",
+);
+
 /// The page for `report`: a summary card, then one card per section in the
 /// order of the console report.
 pub fn render_html(report: &Report, meta: &ReportMeta) -> String {
@@ -40,7 +56,7 @@ pub fn render_html(report: &Report, meta: &ReportMeta) -> String {
          <style>{CSS}</style>\n\
          </head>\n\
          <body>\n\
-         <header class=\"topbar\"><h1>URLFinder Report</h1><span>{owner}</span></header>\n\
+         <header class=\"topbar\"><h1>URLFinder Report</h1><span>{owner}</span>{TOOLS}</header>\n\
          <main>\n",
         escape_html(meta.tool)
     );
@@ -76,16 +92,21 @@ pub fn render_html(report: &Report, meta: &ReportMeta) -> String {
         link_card(&mut out, report, "URL to Fuzz", &report.fuzz, true);
     }
 
-    // One row per host, its registrable domain first; hosts of one domain
-    // follow each other, so the table reads like the console's groups.
+    // One row per host. A domain with several hosts names itself once, in a
+    // cell spanning its rows, so the table reads like the console's groups.
     let domains: Vec<String> = report
         .domain_groups()
         .iter()
         .flat_map(|group| {
-            group
-                .hosts
-                .iter()
-                .map(move |host| format!("{}{}", cell(&group.domain, false), cell(host, false)))
+            let span = group.hosts.len();
+            group.hosts.iter().enumerate().map(move |(i, host)| {
+                let domain = match i {
+                    0 if span > 1 => group_cell(&group.domain, span),
+                    0 => cell(&group.domain, false),
+                    _ => String::new(),
+                };
+                format!("{domain}{}", cell(host, false))
+            })
         })
         .collect();
     card(
@@ -112,7 +133,9 @@ pub fn render_html(report: &Report, meta: &ReportMeta) -> String {
         table(out, &["Type", "Value", "Source"], rows)
     });
 
-    out.push_str("</main>\n</body>\n</html>\n");
+    out.push_str("</main>\n<script>");
+    out.push_str(PAGE_SCRIPT);
+    out.push_str("</script>\n</body>\n</html>\n");
     out
 }
 
@@ -244,6 +267,14 @@ fn cell(value: &str, link: bool) -> String {
     format!("<td{class}>{}</td>", escape_html(value))
 }
 
+/// A domain's name over the `span` rows of its hosts.
+fn group_cell(domain: &str, span: usize) -> String {
+    format!(
+        "<td rowspan=\"{span}\" class=\"group\">{}</td>",
+        escape_html(domain)
+    )
+}
+
 /// The status as a badge: green for `2xx`, amber for `3xx`, red for the rest.
 fn status_cell(status: &str) -> String {
     let class = match status.as_bytes().first() {
@@ -339,6 +370,7 @@ const CSS: &str = concat!(
     "th{background:#fafafa;color:rgba(0,0,0,.85);font-weight:500;white-space:nowrap}",
     "td.n{white-space:nowrap}",
     "tr.empty td{color:rgba(0,0,0,.25);text-align:center}",
+    "td.group{background:#fafafa;color:rgba(0,0,0,.85);font-weight:500}",
     ".facts th{width:120px;border:0}",
     ".facts td{border:0;background:none;padding:4px 16px 4px 0}",
     "a{color:#1890ff;text-decoration:none}",
@@ -348,7 +380,179 @@ const CSS: &str = concat!(
     ".b2{color:#389e0d;background:#f6ffed;border-color:#b7eb8f}",
     ".b3{color:#d48806;background:#fffbe6;border-color:#ffe58f}",
     ".bx{color:#cf1322;background:#fff1f0;border-color:#ffa39e}",
+    // The controls of PAGE_SCRIPT.
+    ".tools{flex-basis:100%;display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:0 0 12px}",
+    ".tools[hidden]{display:none}",
+    ".tools input{flex:1 1 240px;min-width:0;height:32px;padding:0 11px;border:1px solid #d9d9d9;",
+    "border-radius:2px;background:#fff;color:rgba(0,0,0,.65);font-family:inherit}",
+    ".tools input:focus{border-color:#40a9ff;outline:0;box-shadow:0 0 0 2px rgba(24,144,255,.25)}",
+    "#matches{color:#fff;white-space:nowrap}",
+    ".tool{padding:0 7px;border:1px solid #d9d9d9;border-radius:2px;background:#fff;",
+    "color:rgba(0,0,0,.65);font-family:inherit;font-size:12px;line-height:20px;cursor:pointer}",
+    ".tool:hover{color:#1890ff;border-color:#1890ff}",
+    "td .tool{margin-left:8px;vertical-align:middle}",
+    ".card-head{position:relative}",
+    ".card-head.foldable{cursor:pointer}",
+    ".card-head>.tool{position:absolute;right:24px;top:13px}",
+    ".card.folded .card-body{display:none}",
+    ".card.folded .card-head{border-bottom:0}",
+    "main.filtering .card.folded .card-body{display:block}",
+    ".card.nomatch{opacity:.45}",
+    "tr.hide{display:none}",
+    ".offscreen{position:fixed;left:-9999px;top:0}",
+    // The same in the system's dark scheme (Ant Design's dark palette).
+    "@media (prefers-color-scheme:dark){",
+    "body{background:#141414;color:rgba(255,255,255,.75)}",
+    ".topbar{background:#0050b3}",
+    ".note{background:#2b2111;border-color:#594214}",
+    ".card{background:#1f1f1f;border-color:#303030}",
+    ".card-head{background:#262626;border-bottom-color:#303030}",
+    "th{background:#262626;color:rgba(255,255,255,.85)}",
+    "th,td{border-color:#303030}",
+    "td.group{background:#262626;color:rgba(255,255,255,.85)}",
+    "tr.empty td{color:rgba(255,255,255,.25)}",
+    "a{color:#177ddc}",
+    ".count{background:#111d2c;color:#177ddc}",
+    ".b2{color:#49aa19;background:#162312;border-color:#274916}",
+    ".b3{color:#d89614;background:#2b2111;border-color:#594214}",
+    ".bx{color:#ff4d4f;background:#2a1215;border-color:#58181c}",
+    ".tools input,.tool{background:#141414;border-color:#434343;color:rgba(255,255,255,.75)}",
+    ".tools input:focus{border-color:#177ddc;box-shadow:0 0 0 2px rgba(23,125,220,.25)}",
+    ".tool:hover{color:#177ddc;border-color:#177ddc}",
+    "}",
 );
+
+/// What the page does when JavaScript runs: the filter box of the title
+/// bar hides the rows that do not match (cards fold out of the way on their
+/// own), a button by every value copies it, the head of a card folds it and
+/// copies its column whole. A constant, so that nothing from the site can
+/// reach the script element; written in the few constructs every browser of
+/// the last years shares.
+pub const PAGE_SCRIPT: &str = r##"(() => {
+  'use strict';
+  const main = document.querySelector('main');
+  const tools = document.querySelector('.tools');
+  const filter = document.getElementById('filter');
+  const matches = document.getElementById('matches');
+  if (!main || !tools || !filter || !matches) return;
+
+  const button = (label, title, action) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'tool';
+    b.textContent = label;
+    b.title = title;
+    b.addEventListener('click', (e) => {
+      e.stopPropagation();
+      action(b);
+    });
+    return b;
+  };
+  const copy = (text, b) => {
+    const label = b.textContent;
+    const say = (word) => {
+      b.textContent = word;
+      setTimeout(() => { b.textContent = label; }, 1500);
+    };
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(() => say('已复制'), () => say('复制失败'));
+      return;
+    }
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.className = 'offscreen';
+    document.body.appendChild(area);
+    area.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+    area.remove();
+    say(ok ? '已复制' : '复制失败');
+  };
+  // The cell a row is about: Info starts with the category, Domains with the
+  // registrable domain (once per group, so the host is the last cell); every
+  // other table starts with the value itself.
+  const cellOf = (table) => {
+    const head = table.tHead && table.tHead.rows[0] ? table.tHead.rows[0].cells[0].textContent : '';
+    if (head === 'Type') return (row) => row.cells[1];
+    if (head === 'Domain') return (row) => row.cells[row.cells.length - 1];
+    return (row) => row.cells[0];
+  };
+
+  const sections = [];
+  for (const card of main.querySelectorAll('.card')) {
+    const table = card.querySelector('table');
+    if (!table || table.classList.contains('facts')) continue;
+    const head = card.querySelector('.card-head');
+    const badge = head.querySelector('.count');
+    const cell = cellOf(table);
+    const rows = Array.from(table.tBodies[0].rows).filter((row) => !row.classList.contains('empty'));
+    const texts = rows.map((row) => row.textContent.toLowerCase());
+    const cells = rows.map(cell);
+    const values = cells.map((c) => (c ? c.textContent.trim() : ''));
+    values.forEach((value, i) => {
+      if (value) cells[i].appendChild(button('复制', '复制这一行的值', (b) => copy(value, b)));
+    });
+    const all = values.filter(Boolean).join('\n');
+    if (all) head.appendChild(button('复制全部', '复制本段全部 ' + rows.length + ' 行', (b) => copy(all, b)));
+    const set = (folded) => {
+      card.classList.toggle('folded', folded);
+      head.setAttribute('aria-expanded', String(!folded));
+    };
+    head.classList.add('foldable');
+    head.setAttribute('role', 'button');
+    head.setAttribute('tabindex', '0');
+    head.setAttribute('aria-expanded', 'true');
+    const toggle = (e) => {
+      // A key pressed on the head's own button is that button's business.
+      if (e.type === 'keydown' && (e.target !== head || (e.key !== 'Enter' && e.key !== ' '))) return;
+      if (e.type === 'keydown') e.preventDefault();
+      set(!card.classList.contains('folded'));
+    };
+    head.addEventListener('click', toggle);
+    head.addEventListener('keydown', toggle);
+    if (badge) badge.dataset.total = badge.textContent;
+    sections.push({ card, badge, rows, texts, set });
+  }
+
+  const apply = () => {
+    const q = filter.value.trim().toLowerCase();
+    let shown = 0;
+    let total = 0;
+    for (const section of sections) {
+      let n = 0;
+      section.rows.forEach((row, i) => {
+        const hit = q === '' || section.texts[i].indexOf(q) !== -1;
+        row.classList.toggle('hide', !hit);
+        if (hit) n++;
+      });
+      shown += n;
+      total += section.rows.length;
+      section.card.classList.toggle('nomatch', n === 0 && section.rows.length > 0);
+      if (section.badge) {
+        section.badge.textContent = q === '' ? section.badge.dataset.total : n + ' / ' + section.badge.dataset.total;
+      }
+    }
+    // While filtering, a folded card opens: its matches are what is looked for.
+    main.classList.toggle('filtering', q !== '');
+    matches.textContent = q === '' ? '' : shown + ' / ' + total + ' 行';
+  };
+  filter.addEventListener('input', apply);
+  document.getElementById('unfold').addEventListener('click', () => sections.forEach((s) => s.set(false)));
+  document.getElementById('fold').addEventListener('click', () => sections.forEach((s) => s.set(true)));
+  document.addEventListener('keydown', (e) => {
+    if (e.key === '/' && document.activeElement !== filter) {
+      e.preventDefault();
+      filter.focus();
+    } else if (e.key === 'Escape' && document.activeElement === filter) {
+      filter.value = '';
+      apply();
+      filter.blur();
+    }
+  });
+  tools.hidden = false;
+  apply();
+})();
+"##;
 
 #[cfg(test)]
 mod tests {
@@ -435,7 +639,9 @@ mod tests {
         });
         assert!(html
             .starts_with("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">"));
-        assert!(html.ends_with("</main>\n</body>\n</html>\n"));
+        assert!(html.ends_with(&format!(
+            "</main>\n<script>{PAGE_SCRIPT}</script>\n</body>\n</html>\n"
+        )));
         assert!(html.contains("<title>URLFinder Report - example.com</title>"));
 
         let doc = Html::parse_document(&html);
@@ -488,10 +694,30 @@ mod tests {
         );
         assert!(html.contains("<span class=\"badge bx\">404</span>"));
 
-        // A `javascript:` link and a script in a title stay text.
+        // A `javascript:` link and a script in a title stay text. The page's
+        // one script is the constant, with nothing of the site in it, and the
+        // controls stay hidden until it runs.
         assert!(html.contains("<td>javascript:alert(document.domain)</td>"));
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
-        assert_eq!(doc.select(&sel("script")).count(), 0);
+        let scripts: Vec<_> = doc.select(&sel("script")).collect();
+        assert_eq!(scripts.len(), 1);
+        assert!(scripts[0].value().attrs().next().is_none());
+        assert_eq!(scripts[0].text().collect::<String>(), PAGE_SCRIPT);
+        assert!(!PAGE_SCRIPT.contains("example.com") && !PAGE_SCRIPT.contains("alert"));
+        assert!(html.contains(&format!("<span>example.com</span>{TOOLS}</header>")));
+        // The filter box and the two buttons, all inside the hidden bar.
+        let controls: Vec<_> = doc.select(&sel("input, button")).collect();
+        assert_eq!(controls.len(), 3, "the filter box and two buttons");
+        let hidden = |el: scraper::ElementRef| {
+            el.ancestors().any(|a| {
+                matches!(a.value(), scraper::node::Node::Element(e) if e.attr("hidden").is_some())
+            })
+        };
+        assert!(controls.iter().all(|c| hidden(*c)));
+        assert_eq!(
+            doc.select(&sel("input")).next().unwrap().value().id(),
+            Some("filter")
+        );
         // An information hit: its category, its value, and where it was found.
         assert!(html.contains(
             "<tr><td>Email</td><td>a@b.io</td><td><a href=\"http://example.com/app.js\""
@@ -534,7 +760,8 @@ mod tests {
             &ReportMeta::default(),
         );
         // The heading still counts hosts and there is a row per host; the
-        // first column names the registrable domain, so subdomains line up.
+        // first column names the registrable domain, once over the rows of
+        // a domain with several hosts, so subdomains line up under it.
         let card = html
             .split("<h3>Domains <span class=\"count\">3</span></h3>")
             .nth(1)
@@ -547,8 +774,8 @@ mod tests {
         );
         assert_eq!(
             body,
-            "<tr><td>example.com</td><td>example.com</td></tr>\n\
-             <tr><td>example.com</td><td>sub.example.com</td></tr>\n\
+            "<tr><td rowspan=\"2\" class=\"group\">example.com</td><td>example.com</td></tr>\n\
+             <tr><td>sub.example.com</td></tr>\n\
              <tr><td>other.io</td><td>other.io</td></tr>\n\
              </tbody>",
             "{card}"
