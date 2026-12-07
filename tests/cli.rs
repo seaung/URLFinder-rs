@@ -599,3 +599,180 @@ async fn added_info_rules_and_no_extra_rules() {
     assert_eq!(keys, ["Email", "IDcard", "JWT", "Other", "Phone"]);
     assert_eq!(json["info"]["Phone"], serde_json::Value::Null);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passive_adds_what_the_archive_holds() {
+    use wiremock::matchers::query_param;
+
+    let server = site().await;
+    let base = format!("http://127.0.0.1:{}", port(&server));
+    // What a CDX server answers for the target: a URL the crawl has, two it
+    // has not, a static asset and a URL of another host.
+    let cdx_body = format!(
+        "{base}/about\n{base}/old/page\n{base}/static/old.js\n{base}/img/logo.png\nhttp://elsewhere.io/y\n"
+    );
+    Mock::given(method("GET"))
+        .and(path("/cdx/search/cdx"))
+        .and(query_param("url", format!("127.0.0.1:{}/*", port(&server))))
+        .and(query_param("fl", "original"))
+        .and(query_param("collapse", "urlkey"))
+        .and(query_param("limit", "20000"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(cdx_body))
+        .mount(&server)
+        .await;
+    let cdx = format!("{base}/cdx/search/cdx");
+
+    // Without `--passive` the archive is not asked.
+    let out = run(&["-u", &format!("{base}/"), "-s", "all", "--no-banner"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(!stderr(&out).contains("Passive"), "{}", stderr(&out));
+    let asked = server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .any(|r| r.url.path().starts_with("/cdx/"));
+    assert!(!asked);
+
+    // With it: the archived links are listed like the crawled ones, labelled
+    // with their source and verified with the rest; the ones the crawl has
+    // already are not repeated, the asset and the other host are left out.
+    let out = run(&[
+        "-u",
+        &format!("{base}/"),
+        "-s",
+        "all",
+        "--passive",
+        "--cdx",
+        &cdx,
+        "--no-banner",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let (report, err) = (stdout(&out), stderr(&out));
+    assert!(
+        err.contains("Passive OK (Wayback: 返回 5, 新增 2)"),
+        "{err}"
+    );
+    let wayback: Vec<&str> = report
+        .lines()
+        .filter(|line| line.contains("Source: Wayback"))
+        .collect();
+    assert_eq!(wayback.len(), 2, "{report}");
+    // Not on the site any more: 404, kept by `-s all`.
+    assert!(
+        wayback.iter().all(|line| line.contains("Status: 404")),
+        "{report}"
+    );
+    for expected in ["/old/page", "/static/old.js"] {
+        assert!(
+            wayback.iter().any(|line| line.contains(expected)),
+            "{report}"
+        );
+    }
+    for absent in ["/img/logo.png", "elsewhere.io"] {
+        assert!(!report.contains(absent), "stdout has {absent:?}:\n{report}");
+    }
+    assert_eq!(
+        report
+            .lines()
+            .filter(|line| line.contains("/about"))
+            .count(),
+        1,
+        "{report}"
+    );
+    // The JSON report names the source as well.
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("report.json");
+    let out = run(&[
+        "-u",
+        &format!("{base}/"),
+        "--passive",
+        "--cdx",
+        &cdx,
+        "-o",
+        file.to_str().unwrap(),
+        "--no-banner",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let json = std::fs::read_to_string(&file).unwrap();
+    assert!(json.contains(r#""Source":"Wayback""#), "{json}");
+
+    // An archive that does not answer costs a line, not the run.
+    let down = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&down)
+        .await;
+    let out = run(&[
+        "-u",
+        &format!("{base}/"),
+        "--passive",
+        "--cdx",
+        &format!("{}/cdx", down.uri()),
+        "--no-banner",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains(&format!(
+            "Passive 失败 (127.0.0.1:{}): CDX 接口返回 503",
+            port(&server)
+        )),
+        "{err}"
+    );
+    assert!(!err.contains("Passive OK"), "{err}");
+    assert!(stdout(&out).contains("/about"), "{}", stdout(&out));
+
+    // `-ff`: every target's host is asked, a repeated one once.
+    let other = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("<html><body></body></html>")
+                .insert_header("content-type", "text/html"),
+        )
+        .mount(&other)
+        .await;
+    let other_base = format!("http://127.0.0.1:{}", port(&other));
+    Mock::given(method("GET"))
+        .and(path("/cdx/search/cdx"))
+        .and(query_param("url", format!("127.0.0.1:{}/*", port(&other))))
+        .and(query_param("fl", "original"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!("{other_base}/gone\n")))
+        .mount(&server)
+        .await;
+    let targets = dir.path().join("targets.txt");
+    std::fs::write(&targets, format!("{base}/\n{other_base}/\n{base}/app\n")).unwrap();
+    let out = run(&[
+        "-ff",
+        targets.to_str().unwrap(),
+        "--passive",
+        "--cdx",
+        &cdx,
+        "-v",
+        "--no-banner",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let (report, err) = (stdout(&out), stderr(&out));
+    assert!(err.contains("返回 6, 新增 3"), "{err}");
+    for host in [
+        format!("127.0.0.1:{}", port(&server)),
+        format!("127.0.0.1:{}", port(&other)),
+    ] {
+        assert!(err.contains(&host), "{err}");
+    }
+    assert!(
+        report.contains("/old/page") && report.contains("/gone"),
+        "{report}"
+    );
+
+    // `--cdx` alone names nothing.
+    let out = run(&["-u", &format!("{base}/"), "--cdx", &cdx, "--no-banner"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("--cdx 需要与 --passive 一起使用"),
+        "{}",
+        stderr(&out)
+    );
+}

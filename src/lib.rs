@@ -13,6 +13,7 @@
 //! - [`net`]     HTTP client (rustls, proxies, retries)
 //! - [`extract`] URL / script / information extraction from documents
 //! - [`crawler`] scheduling: what is fetched, parsed and followed
+//! - [`passive`] what the Wayback Machine already holds for the target
 //! - [`verify`]  `-s` status validation
 //! - [`fuzz`]    `-z` directory fuzz
 //! - [`output`]  console report, CSV / JSON / TXT / HTML files
@@ -52,6 +53,7 @@ pub mod fuzz;
 pub mod model;
 pub mod net;
 pub mod output;
+pub mod passive;
 pub mod rules;
 pub mod urlx;
 pub mod verify;

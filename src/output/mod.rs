@@ -119,7 +119,7 @@ impl Report {
         }
         let (owner, split) = match opts.only {
             Some((pattern, re)) => {
-                links.retain(|link| on_matching_host(re, &link.key));
+                links.retain(|link| re.matches_host(&link.key));
                 (pattern.to_string(), false)
             }
             None => (result.host.clone(), true),
@@ -176,15 +176,6 @@ impl Report {
             .chain(&self.url)
             .chain(&self.url_other)
     }
-}
-
-/// Upstream `RemoveRepeatElement` with `-d`: the regex is matched against the
-/// link's `host[:port]` (and against `://host[:port]`, the form upstream uses,
-/// so patterns written for it keep working).
-fn on_matching_host(re: &Rule, key: &str) -> bool {
-    urlx::host_with_port(key).is_some_and(|host| {
-        re.is_match(&host) || re.is_match(&format!("://{host}")) || re.is_match(key)
-    })
 }
 
 /// Links of one kind in report order: the target's site first, then - unless

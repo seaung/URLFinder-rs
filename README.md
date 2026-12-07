@@ -13,6 +13,7 @@
 - **提取**：上游正则 + DOM 解析（未加引号的属性、HTML 实体、`iframe` / `form` / `srcset` / `meta refresh` / 内联 CSS）+ JS 启发式（`import` / `require` / `fetch` / `url:` 键 / 模板字符串）+ source map（`sourcesContent` 里的原始源码）。
 - **敏感信息规则包**：在上游 5 类之后追加规则——不带引号的手机号 / 邮箱 / JWT，以及新分类 `AccessKey`（AWS / 阿里云 / 腾讯云）、`ApiKey`（Google / GitHub / GitLab / Slack / Stripe / OpenAI ...）、`PrivateKey`（PEM 头）、`Credential`（`password: "admin123"`、`.env` 里的赋值、硬编码的 `Authorization`、带账号密码的连接串）、`PrivateIp`（`10.x` / `172.16-31.x` / `192.168.x` / `169.254.x`）。`--no-extra-rules` 一次性关掉全部扩展，结果集与上游一致。
 - **验证与 Fuzz**：`-s` 验证状态码、大小、标题和 302 跳转；`-z 1/2/3` 做目录递减 / 两级 / 三级组合 Fuzz；`jsFuzzPath` 探测脚本目录。
+- **被动收集**：`--passive` 向 Wayback Machine（或 `--cdx` 指定的自建 CDX）查询目标存档过的 URL，去重后并入结果，和抓到的链接一起验证、导出。
 - **输出**：控制台报告（按状态着色）、`--urls-only` 纯列表、`-o` 导出 JSON / CSV / HTML / TXT。结果走 stdout，banner / 状态 / 进度走 stderr，重定向和管道不受干扰。
 - **网络**：rustls（不依赖系统 OpenSSL）、HTTP/2、gzip / br / deflate、`-x` 代理、`-H` 自定义请求头、`--retry` 重试、`--host-concurrency` 单主机限速、`--max-body` 体积上限。
 - **体验**：Ctrl+C 优雅停止并输出已有结果、`--completion` 生成 shell 补全、Windows 控制台直接显示中文、明确的退出码。
@@ -52,6 +53,7 @@ urlfinder-rs -u https://example.com -m 2 --urls-only   # 只要 URL 列表
 urlfinder-rs -f targets.txt -s 200 -o out/             # 批量: 只保留 200, 导出到 out/<站点>/
 echo https://example.com | urlfinder-rs -f -           # 从标准输入读取目标
 urlfinder-rs -ff targets.txt -o all.json               # 多个目标合并成一份结果
+urlfinder-rs -u https://example.com --passive -s all   # 并入 Wayback Machine 存档过的 URL, 一起验证
 ```
 
 ## 命令行参数
@@ -83,6 +85,8 @@ urlfinder-rs -ff targets.txt -o all.json               # 多个目标合并成�
 | `--no-color` / `--no-banner` / `--no-progress` | 关闭颜色 / banner / 进度条 |
 | `--no-extra-rules` | 只用上游的规则提取：关闭 DOM 解析、启发式匹配、source map 扫描和敏感信息规则包，结果集与上游一致 |
 | `--map-sources` | 把 source map 的 `sources` 列为链接 |
+| `--passive` | 被动收集：查询 Wayback Machine 存档过的目标 URL 并并入结果，见下文 |
+| `--cdx <URL>` | `--passive` 用的 CDX 接口地址，默认 `https://web.archive.org/cdx/search/cdx`，可换成自建 pywb |
 | `--max-body <MB>` | 响应体读取上限，单位 MB，默认 10 |
 | `--completion <SHELL>` | 生成 shell 自动补全脚本并退出（bash / zsh / fish / powershell / elvish） |
 | `-h, --help` / `-V, --version` | 帮助 / 版本 |
@@ -98,6 +102,15 @@ urlfinder-rs -ff targets.txt -o all.json               # 多个目标合并成�
 | `-m 3` | 与 `-m 2` 相同，但包含 `risks`（`delete`、`remove`、`logout` ...）的路由只记录、不请求 |
 
 `urlSteps` / `jsSteps` / `risks` 可以在配置文件里改。`--max` 达到上限时结果会标注 `达到 -max 上限`。
+
+## 被动收集（`--passive`）
+
+抓取结束后，向 CDX 接口查询目标主机存档过的 URL（`fl=original&collapse=urlkey`，每个主机最多 20000 条），并入结果后再走 `-s` 验证和 `-z` fuzz：
+
+- 存档的 URL 和页面上找到的链接一视同仁：以 `.js` 结尾的归入脚本，其余归入 URL；同样过 `jsFiler` / `urlFiler` 黑名单（按路径匹配，所以 `example\.com` 不会误伤目标自己的绝对 URL）、`-d` 和 `-max`；抓取已经拿到的不再重复。报告里 `Source` 一栏为 `Wayback`。
+- 目标是 `example.com` 或 `www.example.com` 时，两个名字都会查（同一个站点可能以任一名字存档）；子域名、IP 只查自己。
+- 只查存档索引，不会去抓存档页面，也不会向目标多发请求（`-s` 验证除外）。接口不通或返回非 200 时只在 stderr 提示 `Passive 失败 (<主机>): ...`，不影响退出码；CDX 请求有独立的 60 秒超时。`-ff` 时每个目标的主机各查一次。
+- 返回条数达到上限时提示 `可能有更多`，可以换自建 CDX（`--cdx http://127.0.0.1:8080/cdx`，pywb 等）或用 `-d` 缩小范围。
 
 ## 输出
 
@@ -146,7 +159,7 @@ infoFind:            # 敏感信息规则, 分类名可以自定义
 
 ## 与上游的差异
 
-除了新增的参数（`-H`、`--retry`、`--verify-tls`、`--host-concurrency`、`-v`、`--urls-only`、`--no-*`、`--map-sources`、`--max-body`、`--completion`、`-f -` 标准输入）和扩展的提取规则，还有这些有意的不同：
+除了新增的参数（`-H`、`--retry`、`--verify-tls`、`--host-concurrency`、`-v`、`--urls-only`、`--no-*`、`--map-sources`、`--passive` / `--cdx`、`--max-body`、`--completion`、`-f -` 标准输入）和扩展的提取规则，还有这些有意的不同：
 
 | 行为 | 上游 | 本项目 |
 |---|---|---|

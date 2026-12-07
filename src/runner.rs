@@ -6,6 +6,7 @@
 //! the progress bars go to stderr, so `urlfinder-rs -u example.com > out.txt`
 //! stays clean.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{IsTerminal, Read, Write};
@@ -24,7 +25,8 @@ use urlfinder_rs::model::TargetResult;
 use urlfinder_rs::net::{self, ClientOptions};
 use urlfinder_rs::output::style::{Stream, Style};
 use urlfinder_rs::output::{self, Report, ReportMeta, ReportOptions};
-use urlfinder_rs::rules::Rule;
+use urlfinder_rs::passive::{self, Wayback};
+use urlfinder_rs::rules::{Rule, RuleSet};
 use urlfinder_rs::urlx;
 use urlfinder_rs::verify::{
     Limits, StatusFilter, Verifier, VerifyCallback, VerifyOptions, VerifyProgress,
@@ -42,6 +44,9 @@ pub const INTERRUPTED: i32 = 130;
 
 /// Between the results of `-f`, as upstream.
 const SEPARATOR: &str = "----------------------------------------";
+
+/// Request timeout of the archive's CDX API: a slower service than a target.
+const CDX_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Run with `args` (without the program name); the value is the exit code.
 pub async fn run<I>(args: I) -> i32
@@ -160,6 +165,11 @@ impl Progress {
         Arc::new(move |progress| phase.on_steps(progress))
     }
 
+    /// A spinner with a fixed message, for a phase that reports no steps.
+    fn spin(&self, message: &'static str) {
+        self.0.spin(message);
+    }
+
     /// Announce `total` steps unless the callback did already.
     fn announce(&self, total: usize) {
         self.0.announce(total);
@@ -182,20 +192,29 @@ impl Phase {
 
     fn on_crawl(&self, progress: CrawlProgress) {
         let mut slot = self.bar.lock().unwrap_or_else(|e| e.into_inner());
-        let bar = slot.get_or_insert_with(|| {
-            let bar = if self.ui.progress {
-                ProgressBar::new_spinner()
-            } else {
-                ProgressBar::hidden()
-            };
-            bar.set_style(bar_style("{spinner} {wide_msg}"));
-            bar.enable_steady_tick(Duration::from_millis(150));
-            bar
-        });
+        let bar = slot.get_or_insert_with(|| self.spinner());
         bar.set_message(format!(
             "Spider: {} fetched, {} queued, {} links",
             progress.done, progress.queued, progress.links
         ));
+    }
+
+    fn spin(&self, message: &'static str) {
+        let mut slot = self.bar.lock().unwrap_or_else(|e| e.into_inner());
+        slot.get_or_insert_with(|| self.spinner())
+            .set_message(message);
+    }
+
+    /// A spinner, drawn only when progress is wanted.
+    fn spinner(&self) -> ProgressBar {
+        let bar = if self.ui.progress {
+            ProgressBar::new_spinner()
+        } else {
+            ProgressBar::hidden()
+        };
+        bar.set_style(bar_style("{spinner} {wide_msg}"));
+        bar.enable_steady_tick(Duration::from_millis(150));
+        bar
     }
 
     fn on_steps(&self, progress: VerifyProgress) {
@@ -233,10 +252,19 @@ enum Layout {
     Merged,
 }
 
+/// `--passive`: the archive asked after every crawl, with a client of its
+/// own timeout.
+struct PassiveStep {
+    wayback: Wayback,
+    client: net::Client,
+}
+
 /// A run ready to go: everything the targets share.
 struct Job {
     client: net::Client,
     crawler: Crawler,
+    /// The rules the crawler was given, for `--passive`.
+    rules: Arc<RuleSet>,
     /// `-m`
     mode: u8,
     concurrency: usize,
@@ -249,6 +277,8 @@ struct Job {
     status: Option<StatusFilter>,
     /// `-z`
     fuzz: Option<FuzzMode>,
+    /// `--passive`
+    passive: Option<PassiveStep>,
     /// `-d`: the pattern and the compiled rule.
     only: Option<(String, Rule)>,
     /// `-o`
@@ -305,6 +335,20 @@ impl Job {
             return Err(parameter("-z 需要与 -s 一起使用"));
         }
         let only = cli.domain_rule().map_err(|e| parameter(&e))?;
+        // `--cdx` is the address of `--passive`'s archive: it names nothing alone.
+        let wayback = if cli.cdx.is_some() && !cli.passive {
+            return Err(parameter("--cdx 需要与 --passive 一起使用"));
+        } else if cli.passive {
+            Some(
+                match cli.cdx.as_deref() {
+                    Some(address) => Wayback::new(address),
+                    None => Ok(Wayback::default()),
+                }
+                .map_err(parameter)?,
+            )
+        } else {
+            None
+        };
         let base = match cli.base_url.as_deref().map(str::trim) {
             Some(b) if !b.is_empty() => Some(b.to_string()),
             _ => None,
@@ -343,6 +387,18 @@ impl Job {
             eprintln!("HTTP 客户端初始化失败: {err:#}{hint}");
             ERROR
         })?;
+        // The archive is asked with the same client, proxy included, only
+        // more patiently.
+        let passive = match wayback {
+            Some(wayback) => Some(PassiveStep {
+                wayback,
+                client: client.with_timeout(CDX_TIMEOUT).map_err(|err| {
+                    eprintln!("HTTP 客户端初始化失败 (CDX): {err:#}");
+                    ERROR
+                })?,
+            }),
+            None => None,
+        };
 
         let (targets, layout) = read_targets(cli)?;
         if targets.is_empty() {
@@ -351,9 +407,10 @@ impl Job {
         }
 
         let mode = cli.mode as u8;
+        let rules = Arc::new(config.rules);
         let crawler = Crawler::new(
             client.clone(),
-            Arc::new(config.rules),
+            Arc::clone(&rules),
             CrawlOptions {
                 mode,
                 url_steps: config.url_steps as u8,
@@ -373,6 +430,7 @@ impl Job {
         Ok(Some(Job {
             client,
             crawler,
+            rules,
             mode,
             concurrency: thread as usize,
             host_concurrency: host_concurrency as usize,
@@ -380,6 +438,7 @@ impl Job {
             js_fuzz_path: config.js_fuzz_path,
             status,
             fuzz: (!fuzz.is_off()).then_some(fuzz),
+            passive,
             only,
             output: cli
                 .output
@@ -491,6 +550,12 @@ impl Job {
         if result.interrupted || *stop.borrow() {
             return result;
         }
+        if let Some(step) = &self.passive {
+            self.collect_archived(step, seeds, &mut result, stop).await;
+            if result.interrupted || *stop.borrow() {
+                return result;
+            }
+        }
 
         let Some(filter) = &self.status else {
             return result;
@@ -553,6 +618,86 @@ impl Job {
             }
         }
         result
+    }
+
+    /// `--passive`: what the archive holds for the hosts of `seeds` (one for
+    /// a target, every target of `-ff`), added to the links of the crawl
+    /// under the same blacklists, `-d` and `-max`. An archive that does not
+    /// answer costs a line on stderr, not the run.
+    async fn collect_archived(
+        &self,
+        step: &PassiveStep,
+        seeds: &[String],
+        result: &mut TargetResult,
+        stop: &mut watch::Receiver<bool>,
+    ) {
+        let max = self.crawler.options().max;
+        if result.links.len() >= max {
+            self.ui.status("Passive 跳过: 链接数已达 -max 上限");
+            return;
+        }
+        let progress = Progress::new(&self.ui, "Passive");
+        progress.spin("Passive: 查询 Wayback 存档...");
+        let only = self.only.as_ref().map(|(_, rule)| rule);
+        let mut asked: HashSet<String> = HashSet::new();
+        let (mut returned, mut added, mut answered) = (0, 0, 0);
+        let mut capped = false;
+        let mut failed = Vec::new();
+        for seed in seeds {
+            if result.links.len() >= max {
+                break;
+            }
+            // `-ff` may list a host twice; the archive is asked once.
+            let Some(host) = urlx::host_with_port(seed).map(|h| h.to_ascii_lowercase()) else {
+                continue;
+            };
+            if !asked.insert(host.clone()) {
+                continue;
+            }
+            match step
+                .wayback
+                .collect(&step.client, seed, passive::MAX_LIMIT, stop)
+                .await
+            {
+                Ok(archived) => {
+                    answered += 1;
+                    returned += archived.urls.len();
+                    capped |= archived.capped;
+                    added += passive::merge(
+                        result,
+                        &self.rules,
+                        &archived,
+                        passive::MergeOptions { only, max },
+                    );
+                }
+                Err(err) => failed.push((host, err.to_string())),
+            }
+            if *stop.borrow() {
+                break;
+            }
+        }
+        progress.finish();
+        if *stop.borrow() {
+            result.interrupted = true;
+            return;
+        }
+        // Some host answering is a success, the failures listed after it;
+        // none answering is the archive's doing, and only that is said.
+        if answered > 0 || failed.is_empty() {
+            let mut line = format!("Passive OK (Wayback: 返回 {returned}, 新增 {added}");
+            if capped {
+                line.push_str(", 可能有更多");
+            }
+            if self.ui.verbose {
+                let hosts: Vec<&str> = asked.iter().map(String::as_str).collect();
+                line.push_str(&format!(", 查询 {}", hosts.join(" ")));
+            }
+            line.push(')');
+            self.ui.status(line);
+        }
+        for (host, err) in failed {
+            self.ui.status(format!("Passive 失败 ({host}): {err}"));
+        }
     }
 
     /// Print the result, or write it with `-o`. `false`: stdout is gone.
@@ -744,8 +889,59 @@ mod tests {
         );
         // A file that cannot be read.
         assert_eq!(code(&["-f", "no-such-dir/no-such-file.txt"]), ERROR);
+        // `--cdx` is `--passive`'s, and it has to be an address.
+        assert_eq!(
+            code(&["-u", "https://a.com", "--cdx", "http://a.test/cdx"]),
+            ERROR
+        );
+        assert_eq!(
+            code(&["-u", "https://a.com", "--passive", "--cdx", "a.test"]),
+            ERROR
+        );
+        assert_eq!(
+            code(&[
+                "-u",
+                "https://a.com",
+                "--passive",
+                "--cdx",
+                "http://a.test/cdx?x=1"
+            ]),
+            ERROR
+        );
         // Sound arguments build a run.
         assert_eq!(code(&["-u", "https://a.com", "-s", "all", "-z", "1"]), OK);
+    }
+
+    #[test]
+    fn passive_asks_the_archive_named() {
+        // Nothing said: the Internet Archive's, with a timeout of its own.
+        let job = build(&["-u", "https://a.com", "--passive"])
+            .unwrap()
+            .unwrap();
+        let step = job.passive.as_ref().unwrap();
+        assert_eq!(step.wayback.address(), passive::DEFAULT_CDX);
+        assert_eq!(step.client.options().timeout, CDX_TIMEOUT);
+        assert_eq!(
+            job.client.options().timeout,
+            ClientOptions::default().timeout
+        );
+        // A self-hosted CDX, as given.
+        let job = build(&[
+            "-u",
+            "https://a.com",
+            "--passive",
+            "--cdx",
+            " http://127.0.0.1:8080/cdx/ ",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            job.passive.as_ref().unwrap().wayback.address(),
+            "http://127.0.0.1:8080/cdx/"
+        );
+        // Without `--passive`, no archive at all.
+        let job = build(&["-u", "https://a.com"]).unwrap().unwrap();
+        assert!(job.passive.is_none());
     }
 
     #[test]
@@ -782,6 +978,7 @@ mod tests {
             (1, 3)
         );
         assert!(job.status.is_none() && job.fuzz.is_none() && job.only.is_none());
+        assert!(job.passive.is_none());
         assert_eq!(job.layout, Layout::One);
     }
 

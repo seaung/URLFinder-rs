@@ -189,6 +189,14 @@ impl Client {
         &self.opts
     }
 
+    /// The same client (proxy, headers, TLS policy) with another request
+    /// timeout, for a service that answers more slowly than the target.
+    pub fn with_timeout(&self, timeout: Duration) -> anyhow::Result<Client> {
+        let mut opts = self.opts.clone();
+        opts.timeout = timeout;
+        Client::new(opts)
+    }
+
     /// Final URL recorded for a redirected request, if any.
     pub fn redirect_target(&self, requested: &str) -> Option<String> {
         self.redirects.lock().ok()?.get(requested).cloned()

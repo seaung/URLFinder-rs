@@ -116,6 +116,16 @@ impl Rule {
         }
     }
 
+    /// `-d` (upstream `RemoveRepeatElement`): whether a link with this key is
+    /// on a host the rule names. The rule is matched against the link's
+    /// `host[:port]`, against `://host[:port]` (the form upstream uses, so
+    /// patterns written for it keep working) and against the key itself.
+    pub fn matches_host(&self, key: &str) -> bool {
+        urlx::host_with_port(key).is_some_and(|host| {
+            self.is_match(&host) || self.is_match(&format!("://{host}")) || self.is_match(key)
+        })
+    }
+
     /// All non-overlapping matches, in order.
     pub fn find_all<'r, 't>(&'r self, text: &'t str) -> Vec<Match<'t>> {
         let to_match = |c: regex::Captures<'t>| Match {

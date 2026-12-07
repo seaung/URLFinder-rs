@@ -188,6 +188,14 @@ pub struct Cli {
     #[arg(long = "map-sources")]
     pub map_sources: bool,
 
+    /// 向 Wayback Machine 查询目标的历史 URL 并并入结果 (被动收集; 存档页面不会重新抓取)
+    #[arg(long = "passive")]
+    pub passive: bool,
+
+    /// CDX 接口地址, 配合 --passive (默认 https://web.archive.org/cdx/search/cdx, 可换成自建 pywb)
+    #[arg(long = "cdx", value_name = "URL")]
+    pub cdx: Option<String>,
+
     /// 响应体读取上限, 单位 MB
     #[arg(long = "max-body", default_value = "10", value_name = "MB")]
     pub max_body: usize,
@@ -203,6 +211,7 @@ const AFTER_HELP: &str = "\
   urlfinder-rs -u example.com -s all -m 3
   urlfinder-rs -f targets.txt -s 200 -o out
   urlfinder-rs -u https://example.com -s all -z 1 --urls-only
+  urlfinder-rs -u https://example.com --passive -s all
 
 状态行与进度输出到 stderr, 结果输出到 stdout (可安全重定向)。";
 
@@ -496,6 +505,9 @@ mod tests {
             "--map-sources",
             "--max-body",
             "3",
+            "--passive",
+            "--cdx",
+            "http://127.0.0.1:8080/cdx",
             "--completion",
             "bash",
             "-v",
@@ -507,6 +519,8 @@ mod tests {
         );
         assert!(cli.verify_tls && cli.urls_only && cli.no_color && cli.no_banner);
         assert!(cli.no_progress && cli.no_extra_rules && cli.map_sources && cli.verbose);
+        assert!(cli.passive);
+        assert_eq!(cli.cdx.as_deref(), Some("http://127.0.0.1:8080/cdx"));
         assert_eq!(cli.completion.as_deref(), Some("bash"));
     }
 
