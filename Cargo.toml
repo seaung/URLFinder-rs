@@ -46,8 +46,9 @@ reqwest = { version = "0.13", default-features = false, features = [
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 
 # 仅用于打开 Windows 控制台的 VT 处理（ANSI 颜色）；标准库不会自己打开。
+# Win32_System_ProcessStatus 只有基准测试（tests/benchmark.rs）读子进程的峰值内存时用。
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_ProcessStatus"] }
 
 [dev-dependencies]
 wiremock = "0.6"
