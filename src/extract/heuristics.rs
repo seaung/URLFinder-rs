@@ -154,6 +154,14 @@ pub fn heuristics() -> &'static Heuristics {
     HEURISTICS.get_or_init(Heuristics::new)
 }
 
+/// References longer than this (in characters, as captured) are not
+/// references. The patterns below used to stop at it with `{2,250}`, until
+/// that turned out to be what made them slow to compile: a bounded repetition
+/// is unrolled into as many copies of the class, and the first document of a
+/// run paid 65 ms for it. Unbounded, they compile in a tenth of that; the
+/// bound is [`add`]'s to enforce.
+const MAX_REFERENCE_CHARS: usize = 250;
+
 impl Heuristics {
     fn new() -> Heuristics {
         let re = |p: &str| Regex::new(p).expect("heuristic regex compiles");
@@ -162,47 +170,47 @@ impl Heuristics {
             // The leading character is required to be neither a word character
             // nor `@`: CSS `@import` is a style sheet, not a script.
             import_from: re(
-                r#"(?:^|[^\w@$.])(?:import|export)\s*(?:[A-Za-z0-9_$*,\s{}]+?\s*from\s*)?["']([^"'\s]{2,250})["']"#,
+                r#"(?:^|[^\w@$.])(?:import|export)\s*(?:[A-Za-z0-9_$*,\s{}]+?\s*from\s*)?["']([^"'\s]{2,})["']"#,
             ),
             // `import("./a")`, `require("./a")`, `require.resolve("./a")`
             dynamic_import: re(
-                r#"\b(?:import|require)(?:\s*\.\s*resolve)?\s*\(\s*["']([^"'\s]{2,250})["']\s*\)"#,
+                r#"\b(?:import|require)(?:\s*\.\s*resolve)?\s*\(\s*["']([^"'\s]{2,})["']\s*\)"#,
             ),
-            fetch: re(r#"\bfetch\s*\(\s*["']([^"'\s]{2,250})["']"#),
+            fetch: re(r#"\bfetch\s*\(\s*["']([^"'\s]{2,})["']"#),
             jquery: re(
-                r#"\$\s*\.\s*(?:get|post|ajax|getJSON|getScript)\s*\(\s*["']([^"'\s]{2,250})["']"#,
+                r#"\$\s*\.\s*(?:get|post|ajax|getJSON|getScript)\s*\(\s*["']([^"'\s]{2,})["']"#,
             ),
             // `axios.get("/x")`, `this.http.post("/x")`, `api.get("/x")`
             client_call: re(
-                r#"\b(?:axios|http|request|api|client|service|rest|server|resource)\s*(?:\.\s*[A-Za-z0-9_$]+){1,3}\s*\(\s*["']([^"'\s]{2,250})["']"#,
+                r#"\b(?:axios|http|request|api|client|service|rest|server|resource)\s*(?:\.\s*[A-Za-z0-9_$]+){1,3}\s*\(\s*["']([^"'\s]{2,})["']"#,
             ),
             // Any method call whose first argument is a root-relative string.
             method_call: re(
-                r#"\.\s*(?:get|post|put|patch|delete|head|options|request|fetch|download|upload|load|loadUrl|submit|navigate|navigateTo|redirectTo|reLaunch|switchTab|redirect|open|push|replace|href|go|route|json|jsonp|ajax|connect|send|invoke)\s*\(\s*["'](/[^"'\s]{2,250})["']"#,
+                r#"\.\s*(?:get|post|put|patch|delete|head|options|request|fetch|download|upload|load|loadUrl|submit|navigate|navigateTo|redirectTo|reLaunch|switchTab|redirect|open|push|replace|href|go|route|json|jsonp|ajax|connect|send|invoke)\s*\(\s*["'](/[^"'\s]+)["']"#,
             ),
             xhr_open: re(
-                r#"\.\s*open\s*\(\s*["'](?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)["']\s*,\s*["']([^"'\s]{2,250})["']"#,
+                r#"\.\s*open\s*\(\s*["'](?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)["']\s*,\s*["']([^"'\s]{2,})["']"#,
             ),
             route_call: re(
-                r#"\b(?:app|router|server|api|routes|route|application|express|koa|fastify|endpoints|resources|controller|ctrl)\s*(?:\.\s*[A-Za-z0-9_$]+)?\s*\.\s*(?:get|post|put|patch|delete|all|use|route|any|resource|on)\s*\(\s*["'](/[^"'\s]{2,250})["']"#,
+                r#"\b(?:app|router|server|api|routes|route|application|express|koa|fastify|endpoints|resources|controller|ctrl)\s*(?:\.\s*[A-Za-z0-9_$]+)?\s*\.\s*(?:get|post|put|patch|delete|all|use|route|any|resource|on)\s*\(\s*["'](/[^"'\s]+)["']"#,
             ),
             // `@Get("/x")`, `@RequestMapping("/x")`, `@app.route({path: "/x"})`
             decorator: re(
-                r#"@[A-Za-z_]\w*(?:\.\w+)*\s*\(\s*(?:["'](/[^"'\s]{2,250})["']|\{\s*path\s*:\s*["'](/[^"'\s]{2,250})["'])"#,
+                r#"@[A-Za-z_]\w*(?:\.\w+)*\s*\(\s*(?:["'](/[^"'\s]+)["']|\{\s*path\s*:\s*["'](/[^"'\s]+)["'])"#,
             ),
             // `location.href = "/x"`, `location.assign("/x")`, `location = "/x"`
             navigation: re(
-                r#"\blocation\s*(?:\.\s*(?:href|assign|replace|pathname))?\s*(?:[+\-*/%]?=|\()\s*["'](/[^"'\s]{2,250})["']"#,
+                r#"\blocation\s*(?:\.\s*(?:href|assign|replace|pathname))?\s*(?:[+\-*/%]?=|\()\s*["'](/[^"'\s]+)["']"#,
             ),
             constructor: re(
-                r#"\bnew\s+(?:WebSocket|EventSource|Worker|SharedWorker|Worklet)\s*\(\s*(?:["'][^"']*["']\s*\+\s*)?["']([^"'\s]{2,250})["']"#,
+                r#"\bnew\s+(?:WebSocket|EventSource|Worker|SharedWorker|Worklet)\s*\(\s*(?:["'][^"']*["']\s*\+\s*)?["']([^"'\s]{2,})["']"#,
             ),
-            key: re(r#"["']?\b([A-Za-z_]\w*)\b["']?\s*:\s*["']([^"'\s]{2,250})["']"#),
+            key: re(r#"["']?\b([A-Za-z_]\w*)\b["']?\s*:\s*["']([^"'\s]{2,})["']"#),
             // Quoted / backtick strings that are absolute or root-relative references.
-            string_ref: re(r#"["'`]((?:https?:)?//[^"'`\s<>\\]{2,250}|/[^"'`\s<>\\]{1,250})["'`]"#),
-            template: re(r#"`([^`\n]{1,250})`"#),
-            css_url: re(r#"url\(\s*["']?([^"')\s]{1,250})["']?\s*\)"#),
-            css_import: re(r#"@import\s+(?:url\(\s*)?["']([^"')\s]{1,250})["']"#),
+            string_ref: re(r#"["'`]((?:https?:)?//[^"'`\s<>\\]{2,}|/[^"'`\s<>\\]+)["'`]"#),
+            template: re(r#"`([^`\n]+)`"#),
+            css_url: re(r#"url\(\s*["']?([^"')\s]+)["']?\s*\)"#),
+            css_import: re(r#"@import\s+(?:url\(\s*)?["']([^"')\s]+)["']"#),
             source_map: re(r"(?m)^[ \t]*//[#@][ \t]*sourceMappingURL=(\S+)"),
             // `/*# sourceMappingURL=app.css.map */` of compiled style sheets.
             source_map_css: re(r"/\*[#@][ \t]*sourceMappingURL=(\S+?)[ \t]*\*/"),
@@ -260,6 +268,9 @@ impl Heuristics {
             }
         }
         for c in self.template.captures_iter(text) {
+            if c[1].chars().count() > MAX_REFERENCE_CHARS {
+                continue;
+            }
             let stripped = strip_template_exprs(&c[1]);
             if stripped.starts_with('/') || starts_ici(&stripped, "http") {
                 add(&mut out, &stripped, false);
@@ -295,6 +306,9 @@ fn starts_ici(s: &str, prefix: &str) -> bool {
 }
 
 fn add(out: &mut Vec<Hint>, raw: &str, force_js: bool) {
+    if raw.chars().count() > MAX_REFERENCE_CHARS {
+        return;
+    }
     // Trailing sentence punctuation is prose, not part of the reference.
     let raw = raw.trim_end_matches(['.', ',', ';', ':', '!', '?']);
     let value = crate::rules::clean_reference(raw);
@@ -490,6 +504,19 @@ mod tests {
                 .as_deref(),
             Some("x")
         );
+    }
+
+    #[test]
+    fn references_have_a_length_cap() {
+        // As long as the patterns used to allow (`{2,250}`), and no longer:
+        // 301 characters are out even though they would decode to 101 bytes.
+        let encoded = |n: usize| format!("/{}", "%41".repeat(n));
+        assert!(!values(&format!("fetch(\"{}\")", encoded(80))).is_empty());
+        assert!(values(&format!("fetch(\"{}\")", encoded(100))).is_empty());
+        // A template literal is measured before its `${...}` expressions go.
+        let template = |n: usize| format!("const p = `${{x}}/{}`;", "a".repeat(n));
+        assert!(!values(&template(245)).is_empty());
+        assert!(values(&template(246)).is_empty());
     }
 
     #[test]
