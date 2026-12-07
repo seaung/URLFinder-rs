@@ -15,6 +15,7 @@
 - **验证与 Fuzz**：`-s` 验证状态码、大小、标题和 302 跳转；`-z 1/2/3` 做目录递减 / 两级 / 三级组合 Fuzz；`jsFuzzPath` 探测脚本目录。
 - **被动收集**：`--passive` 向 Wayback Machine（或 `--cdx` 指定的自建 CDX）查询目标存档过的 URL，去重后并入结果，和抓到的链接一起验证、导出。
 - **端点去重**：`--unique` 把只有锚点、追踪参数或参数顺序不同的 URL 合并为一个端点，`-s` 验证也随之少发请求。
+- **域名归类**：主组 / Other 按公共后缀列表取可注册域名判断（`www.example.com.cn` → `example.com.cn`，不再像上游那样截成 `com.cn`），报告的 Domain 段把同一域名下的子域名和端口归为一组。
 - **输出**：控制台报告（按状态着色）、`--urls-only` 纯列表、`-o` 导出 JSON / CSV / HTML / TXT。结果走 stdout，banner / 状态 / 进度走 stderr，重定向和管道不受干扰。
 - **网络**：rustls（不依赖系统 OpenSSL）、HTTP/2、gzip / br / deflate、`-x` 代理、`-H` 自定义请求头、`--retry` 重试、`--host-concurrency` 单主机限速、`--max-body` 体积上限。
 - **体验**：Ctrl+C 优雅停止并输出已有结果、`--completion` 生成 shell 补全、Windows 控制台直接显示中文、明确的退出码。
