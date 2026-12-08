@@ -31,6 +31,15 @@ indicatif = "0.18"
 # 公共后缀列表（内置数据，无依赖）：把 www.example.com.cn 归到 example.com.cn 而不是 com.cn。
 psl = "2.1"
 
+# 可选依赖（feature = "ast"）。精确锁定版本：MSRV 1.85 只能编译 0.75.1，且
+# src/extract/ast/children.rs 是从这一版的语法定义生成的。
+oxc_parser = { version = "=0.75.1", default-features = false, optional = true }
+oxc_allocator = { version = "=0.75.1", optional = true }
+oxc_ast = { version = "=0.75.1", optional = true }
+oxc_span = { version = "=0.75.1", optional = true }
+# BinaryOperator and its kind, for the value walker.
+oxc_syntax = { version = "=0.75.1", optional = true }
+
 tokio = { version = "1.47", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
 
 # 默认 TLS = rustls + ring（无需 NASM / cmake，便于交叉编译）。
@@ -53,6 +62,11 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 [dev-dependencies]
 wiremock = "0.6"
 tempfile = "3.19"
+
+# 可选功能：默认构建不启用，不影响默认依赖与体积。
+[features]
+# AST 提取后端（oxc）：JS/TS 按语法树取值，能还原字符串拼接、模板字符串与常量。
+ast = ["dep:oxc_parser", "dep:oxc_allocator", "dep:oxc_ast", "dep:oxc_span", "dep:oxc_syntax"]
 
 [profile.release]
 opt-level = 3

@@ -306,14 +306,52 @@ fn starts_ici(s: &str, prefix: &str) -> bool {
 }
 
 fn add(out: &mut Vec<Hint>, raw: &str, force_js: bool) {
+    if let Some(h) = hint(raw, force_js) {
+        out.push(h);
+    }
+}
+
+/// The hint `add` would push for a raw reference, `None` when it is not
+/// plausible.
+pub fn hint(raw: &str, force_js: bool) -> Option<Hint> {
     if raw.chars().count() > MAX_REFERENCE_CHARS {
-        return;
+        return None;
     }
     // Trailing sentence punctuation is prose, not part of the reference.
     let raw = raw.trim_end_matches(['.', ',', ';', ':', '!', '?']);
     let value = crate::rules::clean_reference(raw);
-    if plausible(&value) {
-        out.push(Hint { value, force_js });
+    plausible(&value).then_some(Hint { value, force_js })
+}
+
+/// What an object key's string value means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyClass {
+    /// A reference in any form.
+    Any,
+    /// A reference only when root-relative.
+    Root,
+    /// Not a reference.
+    Other,
+}
+
+/// Classify an object key (any case).
+pub fn key_class(key: &str) -> KeyClass {
+    let key = key.to_ascii_lowercase();
+    if KEYS_ANY.contains(&key.as_str()) {
+        KeyClass::Any
+    } else if KEYS_ROOT.contains(&key.as_str()) {
+        KeyClass::Root
+    } else {
+        KeyClass::Other
+    }
+}
+
+/// Accept a string under an object key, per its class.
+pub fn key_value(key: &str, value: &str) -> Option<Hint> {
+    match key_class(key) {
+        KeyClass::Any => hint(value, false),
+        KeyClass::Root if value.starts_with('/') => hint(value, false),
+        _ => None,
     }
 }
 

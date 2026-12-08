@@ -25,6 +25,8 @@ pub enum LinkOrigin {
     Dom,
     /// JavaScript heuristics (fetch / axios / routers ...).
     Heuristic,
+    /// JavaScript AST (`ast` feature): values the heuristics cannot read.
+    Ast,
     /// Source map (`*.map`).
     SourceMap,
     /// `-z` / `jsFuzzPath` brute force.

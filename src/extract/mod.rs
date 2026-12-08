@@ -6,12 +6,17 @@
 //!    `iframe`/`form`/`object`/`srcset`, `meta refresh`, inline CSS
 //! 3. JavaScript heuristics ([`heuristics::heuristics`]): imports, `fetch`, `url:` keys ...
 //! 4. source maps ([`sourcemap`]): `sourcesContent` is scanned like a document
+//! 5. JavaScript AST (`ast` feature): strings the heuristics cannot read as
+//!    one value (`a + b`, templates, constants)
 //!
-//! Passes 2-4 are only run when `extra` is enabled ([`Extractor::upstream_only`]
+//! Passes 2-5 are only run when `extra` is enabled ([`Extractor::upstream_only`]
 //! turns them off, which gives the upstream result set).
 
 pub mod heuristics;
 pub mod sourcemap;
+
+#[cfg(feature = "ast")]
+pub(crate) mod ast;
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -102,7 +107,7 @@ impl<'a> Extractor<'a> {
 
     pub fn extract(&self, doc: &Document) -> Found {
         let mut kind = doc.kind();
-        let mut ctx = Ctx::new(self);
+        let mut ctx = Ctx::new(self, doc.url);
         if kind == DocKind::Map {
             if self.extra {
                 // A source map is read structurally; the JSON text itself is never
@@ -126,17 +131,28 @@ impl<'a> Extractor<'a> {
 /// State of one extraction: the results plus the sets used for de-duplication.
 struct Ctx<'e, 'a> {
     ex: &'e Extractor<'a>,
+    /// URL of the document, for what only its extension decides.
+    #[cfg(feature = "ast")]
+    url: &'a str,
     found: Found,
     js: HashSet<String>,
     urls: HashSet<String>,
     info: HashSet<(String, String)>,
+    /// Inline `<script>` bodies, for the AST pass.
+    #[cfg(feature = "ast")]
+    inline: Vec<String>,
 }
 
 impl<'e, 'a> Ctx<'e, 'a> {
-    fn new(ex: &'e Extractor<'a>) -> Self {
+    #[cfg_attr(not(feature = "ast"), allow(unused_variables))]
+    fn new(ex: &'e Extractor<'a>, url: &'a str) -> Self {
         Ctx {
             ex,
+            #[cfg(feature = "ast")]
+            url,
             found: Found::default(),
+            #[cfg(feature = "ast")]
+            inline: Vec::new(),
             js: HashSet::new(),
             urls: HashSet::new(),
             info: HashSet::new(),
@@ -228,6 +244,16 @@ impl<'e, 'a> Ctx<'e, 'a> {
         if kind == DocKind::Css {
             for hint in heuristics().css(text) {
                 self.push(&hint.value, false, LinkOrigin::Heuristic);
+            }
+        }
+        // The AST pass reads what the heuristics cannot see as one value.
+        #[cfg(feature = "ast")]
+        {
+            if ast::reads(kind, self.url) {
+                self.scan_ast(text, ast::dialect_for(self.url));
+            }
+            for script in std::mem::take(&mut self.inline) {
+                self.scan_ast(&script, ast::INLINE);
             }
         }
         if matches!(kind, DocKind::Js | DocKind::Text | DocKind::Css) {
@@ -350,6 +376,23 @@ impl<'e, 'a> Ctx<'e, 'a> {
                 self.push_css(style);
             }
         }
+        // Inline scripts are read by the AST pass, after the heuristics.
+        #[cfg(feature = "ast")]
+        for el in html.select(&dom.script) {
+            let js = el.attr("type").is_none_or(is_script_type);
+            if js && el.attr("src").is_none() {
+                self.inline.push(el.text().collect());
+            }
+        }
+    }
+
+    /// The AST pass on a script text.
+    #[cfg(feature = "ast")]
+    fn scan_ast(&mut self, text: &str, dialect: ast::guard::Dialect) {
+        for hint in ast::find(text, dialect) {
+            let is_js = hint.is_script();
+            self.push(&hint.value, is_js, LinkOrigin::Ast);
+        }
     }
 
     fn push_dom(&mut self, value: &str, script: bool) {
@@ -467,15 +510,7 @@ fn essence(content_type: &str) -> String {
 /// the content. The URL extension wins because servers often ship `.js` as
 /// `text/html` or `application/octet-stream`.
 pub fn detect_kind(url: &str, content_type: Option<&str>, text: &str) -> DocKind {
-    let path = url::Url::parse(url)
-        .map(|u| u.path().to_ascii_lowercase())
-        .unwrap_or_default();
-    let ext = path
-        .rsplit('/')
-        .next()
-        .and_then(|file| file.rsplit_once('.'))
-        .map(|(_, e)| e.to_string());
-    match ext.as_deref() {
+    match url_extension(url).as_deref() {
         Some("js" | "mjs" | "cjs") => return DocKind::Js,
         Some("css") => return DocKind::Css,
         Some("map") => return DocKind::Map,
@@ -516,6 +551,15 @@ pub fn detect_kind(url: &str, content_type: Option<&str>, text: &str) -> DocKind
         return DocKind::Map;
     }
     sniff(text)
+}
+
+/// The extension of a URL's last path segment, lowercased.
+fn url_extension(url: &str) -> Option<String> {
+    let path = url::Url::parse(url).ok()?.path().to_ascii_lowercase();
+    path.rsplit('/')
+        .next()?
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_string())
 }
 
 fn sniff(text: &str) -> DocKind {
@@ -573,6 +617,9 @@ struct Dom {
     style: Selector,
     styled: Selector,
     base: Selector,
+    /// Inline scripts, for the AST pass.
+    #[cfg(feature = "ast")]
+    script: Selector,
 }
 
 fn dom() -> &'static Dom {
@@ -590,8 +637,25 @@ fn dom() -> &'static Dom {
             style: sel("style"),
             styled: sel("[style]"),
             base: sel("base[href]"),
+            #[cfg(feature = "ast")]
+            script: sel("script"),
         }
     })
+}
+
+/// A `<script type>` that holds JavaScript: none, `module` or a JavaScript
+/// MIME type (not `importmap`, `application/json`, `text/template` ...).
+#[cfg(feature = "ast")]
+fn is_script_type(t: &str) -> bool {
+    matches!(
+        essence(t).as_str(),
+        "" | "module"
+            | "text/javascript"
+            | "application/javascript"
+            | "application/x-javascript"
+            | "text/ecmascript"
+            | "application/ecmascript"
+    )
 }
 
 const DATA_ATTRS: &[&str] = &[
@@ -762,6 +826,65 @@ mod tests {
         assert!(!urls.contains(&"/search?q=1&amp"), "{urls:?}");
         assert_eq!(found.title.as_deref(), Some("T & U"));
         assert_eq!(found.base_href.as_deref(), Some("/app/"));
+    }
+
+    /// The references found with `origin`.
+    #[cfg(feature = "ast")]
+    fn with_origin(list: &[FoundRef], origin: LinkOrigin) -> Vec<&str> {
+        list.iter()
+            .filter(|r| r.origin == origin)
+            .map(|r| r.reference.as_str())
+            .collect()
+    }
+
+    #[cfg(feature = "ast")]
+    #[test]
+    fn ast_pass_reads_what_the_heuristics_cannot() {
+        fn ast(list: &[FoundRef]) -> Vec<&str> {
+            with_origin(list, LinkOrigin::Ast)
+        }
+        let js = "fetch(\"/api/\" + \"users\");\nconst BASE = \"/v2\";\nfetch(`${BASE}/me`);\nfetch('/plain');\nimport x from \"./util\";\nconst cfg = { api: \"/cfg\" };\n$.get(cfg.api);\nfetch(\"/api/\" + version);\n";
+        let found = Extractor::new(rules()).extract(&js_doc(js));
+        // Only what the rules and the heuristics miss carries the AST origin:
+        // the rules already take every quoted `"/..."` literal.
+        assert_eq!(ast(&found.urls), ["/api/users", "/v2/me"]);
+        assert!(ast(&found.js).is_empty());
+        assert_eq!(with_origin(&found.urls, LinkOrigin::Heuristic), ["/me"]);
+        assert_eq!(with_origin(&found.js, LinkOrigin::Heuristic), ["./util"]);
+
+        // Upstream parity mode has no AST pass.
+        let found = Extractor::new(rules()).upstream_only().extract(&js_doc(js));
+        assert!(ast(&found.urls).is_empty() && ast(&found.js).is_empty());
+
+        // A TypeScript source without a JavaScript keyword is text to the
+        // kind detection; the pass reads it by extension, as TypeScript.
+        let ts = Document {
+            url: "http://h/src/a.TS",
+            content_type: Some("text/plain"),
+            text: "interface C { url: string }\nfetch(\"/ts\" + \"/x\");",
+        };
+        assert_eq!(ts.kind(), DocKind::Text);
+        let found = Extractor::new(rules()).extract(&ts);
+        assert_eq!(ast(&found.urls), ["/ts/x"]);
+        // Other text is left alone, whatever it holds.
+        let other = Document {
+            url: "http://h/a/b.txt",
+            content_type: None,
+            text: "fetch(\"/t\" + \"/x\");",
+        };
+        let found = Extractor::new(rules()).extract(&other);
+        assert!(ast(&found.urls).is_empty());
+
+        // Inline scripts of an HTML page: JavaScript and modules, not JSON
+        // data blocks (`importmap`, `application/json`).
+        let html = r#"<html><body><script>fetch("/a" + "/b");</script>
+            <script type="module">import x from "./m"; fetch(`/c/${x}`); const u = "/d"; fetch(u + "/e");</script>
+            <script type="application/json">{"x": fetch("/f" + "/g")}</script>
+            <script type="importmap">{"imports": {"a": fetch("/h" + "/i")}}</script>
+            <script src="/s.js"></script></body></html>"#;
+        let found = Extractor::new(rules()).extract(&html_doc(html));
+        assert_eq!(ast(&found.urls), ["/a/b", "/d/e"]);
+        assert!(ast(&found.js).is_empty());
     }
 
     #[test]
