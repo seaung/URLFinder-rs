@@ -1,0 +1,8 @@
+# LF everywhere, whatever a contributor's core.autocrlf says: the index is
+# LF, rustfmt and the Makefile are run on Linux and macOS as well, and
+# rust-analyzer misreads the `\` + newline continuation of a string literal in
+# a CRLF file (a syntax error on every such line).
+* text=auto eol=lf
+
+# cmd.exe wants CRLF.
+*.bat text eol=crlf
