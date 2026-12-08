@@ -48,6 +48,28 @@ cargo build --release --features ast,browser
 
 `browser`：用本机已安装的 Chrome / Edge / Chromium 渲染页面，见「无头浏览器渲染（`--browser`）」。不带 `fetcher`：程序不会在运行时下载浏览器，找不到时给出 `--browser-path` 的提示。
 
+### 打包
+
+`Makefile`（Linux、macOS，以及装了 make 的 Windows：Git Bash / MSYS2）和 `scripts\build.bat`（Windows，内部调用 `scripts\build.ps1`）做同一件事：检查、构建，再打成带版本号的压缩包。两者都带 `--locked`。
+
+```bash
+make                # 本机的 release 二进制，开启全部可选 feature
+make check          # fmt --check、clippy -D warnings、全部测试
+make dist           # dist/urlfinder-rs-<版本>-<os>-<arch>.tar.gz 和 dist/SHA256SUMS
+make dist TARGET=aarch64-unknown-linux-musl   # 交叉编译（先 rustup target add <triple>）
+make dist FEATURES=none                       # 默认构建，不带可选 feature
+make install        # 装到 ~/.local/bin
+```
+
+```powershell
+scripts\build.bat                 # 同 make
+scripts\build.bat -Check -Dist    # 同 make check 加 make dist，产出 dist\<名称>.zip
+scripts\build.bat -Dist -Targets aarch64-pc-windows-msvc,x86_64-pc-windows-gnu
+scripts\build.bat -Dist -Features none
+```
+
+压缩包（`urlfinder-rs-0.5.0-windows-x86_64.zip`、`urlfinder-rs-0.5.0-linux-x86_64.tar.gz`……）里是二进制、`README.md`、`LICENSE` 和默认的 `config.yaml`，解压后 `-i config.yaml` 直接可用。交叉编译时本机的二进制也会一起构建：`config.yaml` 由它写出，为别的平台构建的二进制在本机跑不起来。`CARGO_TARGET_DIR` 照常生效。`dist/SHA256SUMS` 覆盖 `dist/` 下的全部压缩包，用 `sha256sum -c SHA256SUMS` 校验。
+
 ### Shell 补全
 
 ```bash
