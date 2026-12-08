@@ -192,6 +192,10 @@ pub struct Cli {
     #[arg(long = "passive")]
     pub passive: bool,
 
+    /// 启动时向 GitHub 查询有没有新版本, 结果输出到 stderr (需要联网, 请求走 -x 代理; 不影响结果和退出码)
+    #[arg(long = "check-update")]
+    pub check_update: bool,
+
     /// 用无头浏览器渲染页面 (SPA 等由 JS 生成内容的站点): 页面脚本跑完后读取 DOM, 并记下页面发出的请求; 需要本机已安装 Chrome / Edge / Chromium
     #[cfg_attr(feature = "browser", arg(long = "browser"))]
     #[cfg_attr(not(feature = "browser"), arg(skip), allow(dead_code))]

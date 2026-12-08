@@ -501,6 +501,7 @@ async fn help_banner_and_completion() {
             "--max <N>",
             "--timeout",
             "--urls-only",
+            "--check-update",
         ] {
             assert!(printed.contains(flag), "{help} lacks {flag:?}");
         }
@@ -578,6 +579,186 @@ async fn headers_of_the_flags_are_sent() {
     };
     assert_eq!(header("user-agent").as_deref(), Some("cli-ua"));
     assert_eq!(header("x-token").as_deref(), Some("abc"));
+}
+
+/// The update API of `--check-update` as a server: every request answered
+/// with `status` and the release `tag` (whose page is `url`).
+async fn releases(status: u16, tag: &str, url: &str) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(status).set_body_json(serde_json::json!({
+                "tag_name": tag,
+                "html_url": url,
+                "draft": false,
+                "prerelease": false,
+            })),
+        )
+        .mount(&server)
+        .await;
+    server
+}
+
+/// Run the tool with the update API of `--check-update` at `api`.
+fn run_checking(api: &str, args: &[&str]) -> Output {
+    Command::new(BIN)
+        .args(args)
+        .env("URLFINDER_UPDATE_URL", api)
+        .output()
+        .expect("the binary runs")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn update_check_is_opt_in_and_leaves_the_result_alone() {
+    let server = site().await;
+    let target = format!("{}/", server.uri());
+    let current = env!("CARGO_PKG_VERSION");
+    let page = "https://example.com/releases/tag/v999.0.0";
+    let api = releases(200, "v999.0.0", page).await;
+    // The cookies and the header are the target's, not the API's.
+    let scan = [
+        "-u",
+        &target,
+        "-c",
+        "sid=1",
+        "-H",
+        "X-Token: abc",
+        "--no-banner",
+    ];
+    let checking = [scan.as_slice(), &["--check-update"]].concat();
+
+    // Without the flag nothing is asked and nothing said.
+    let plain = run(&scan);
+    assert_eq!(plain.status.code(), Some(0), "{}", stderr(&plain));
+    assert!(api.received_requests().await.unwrap_or_default().is_empty());
+    assert!(!stderr(&plain).contains("版本"));
+
+    // With it: the notice on stderr, before the run; the result as it was.
+    let out = run_checking(&api.uri(), &checking);
+    assert_eq!(out.status.code(), plain.status.code(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), stdout(&plain));
+    let err = stderr(&out);
+    let notice = err.find("新版本可用").expect("the notice");
+    assert!(
+        err.contains(&format!("新版本可用: v999.0.0 (当前 {current})")),
+        "{err}"
+    );
+    assert!(err.contains(&format!("下载: {page}")), "{err}");
+    assert!(
+        notice < err.find("Target URL: ").unwrap_or(usize::MAX),
+        "{err}"
+    );
+    assert!(!stdout(&out).contains("新版本可用"));
+    // Asked once, as the tool, with nothing of the target's.
+    let requests = api.received_requests().await.unwrap_or_default();
+    assert_eq!(requests.len(), 1);
+    let headers = &requests[0].headers;
+    assert_eq!(
+        headers
+            .get("user-agent")
+            .and_then(|value| value.to_str().ok()),
+        Some(concat!("urlfinder-rs/", env!("CARGO_PKG_VERSION")))
+    );
+    assert!(headers.get("cookie").is_none() && headers.get("x-token").is_none());
+
+    // The latest release being the one running, a check that fails, an
+    // answer that is no release: a line each, the result as it was.
+    let same = releases(200, &format!("v{current}"), "").await;
+    let out = run_checking(&same.uri(), &checking);
+    assert_eq!((out.status.code(), stdout(&out)), (Some(0), stdout(&plain)));
+    assert!(
+        stderr(&out).contains(&format!("已是最新版本 ({current})")),
+        "{}",
+        stderr(&out)
+    );
+    for (status, tag, said) in [
+        (403, "", "检查更新失败: HTTP 403"),
+        (500, "", "检查更新失败: HTTP 500"),
+        (200, "nightly", "检查更新失败: 发布信息的版本号无法识别"),
+        (200, "", "检查更新失败: 发布信息的版本号无法识别"),
+    ] {
+        let api = releases(status, tag, "").await;
+        let out = run_checking(&api.uri(), &checking);
+        assert_eq!(
+            (out.status.code(), stdout(&out)),
+            (Some(0), stdout(&plain)),
+            "{status} {tag:?}"
+        );
+        assert!(
+            stderr(&out).contains(said),
+            "{status} {tag:?}: {}",
+            stderr(&out)
+        );
+    }
+    // An answer from something else altogether (a proxy's error page).
+    let garbage = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<html>gateway</html>"))
+        .mount(&garbage)
+        .await;
+    let out = run_checking(&garbage.uri(), &checking);
+    assert_eq!((out.status.code(), stdout(&out)), (Some(0), stdout(&plain)));
+    assert!(
+        stderr(&out).contains("检查更新失败: 发布信息无法解析"),
+        "{}",
+        stderr(&out)
+    );
+    // Nowhere to ask (a port nothing listens on): said the same way.
+    let out = run_checking("http://127.0.0.1:9/latest", &checking);
+    assert_eq!((out.status.code(), stdout(&out)), (Some(0), stdout(&plain)));
+    let err = stderr(&out);
+    assert!(
+        err.contains("检查更新失败: 连接失败") && err.contains("Spider OK"),
+        "{err}"
+    );
+
+    // A run that fails fails as it would: the check is not what failed it.
+    // (A report that cannot be written: a directory sits where the file goes.)
+    let blocked = tempfile::tempdir().unwrap();
+    let report = blocked.path().join("out.json");
+    std::fs::create_dir(&report).unwrap();
+    let failing = ["-u", &target, "-o", report.to_str().unwrap(), "--no-banner"];
+    let plain = run(&failing);
+    assert_eq!(plain.status.code(), Some(1), "{}", stderr(&plain));
+    let out = run_checking(
+        &same.uri(),
+        &[failing.as_slice(), &["--check-update"]].concat(),
+    );
+    assert_eq!(out.status.code(), plain.status.code(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), stdout(&plain));
+    assert!(stderr(&out).contains("已是最新版本"), "{}", stderr(&out));
+
+    // Nothing is asked of a run that does not scan: `-i` writing the config,
+    // or a parameter error.
+    let api = releases(200, "v999.0.0", page).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.yaml");
+    let out = run_checking(
+        &api.uri(),
+        &[
+            "-i",
+            config.to_str().unwrap(),
+            "--no-banner",
+            "--check-update",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert!(config.is_file());
+    let out = run_checking(
+        &api.uri(),
+        &[
+            "-u",
+            "https://a.com",
+            "-t",
+            "0",
+            "--no-banner",
+            "--check-update",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("参数错误: thread must be greater than 0"));
+    assert!(!stderr(&out).contains("版本"));
+    assert!(api.received_requests().await.unwrap_or_default().is_empty());
 }
 
 /// A page with sensitive information the way it turns up for real: in text

@@ -34,6 +34,7 @@ use urlfinder_rs::output::style::{Stream, Style};
 use urlfinder_rs::output::{self, Report, ReportMeta, ReportOptions};
 use urlfinder_rs::passive::{self, Wayback};
 use urlfinder_rs::rules::{Rule, RuleSet};
+use urlfinder_rs::update;
 use urlfinder_rs::urlx;
 use urlfinder_rs::verify::{
     Limits, StatusFilter, Verifier, VerifyCallback, VerifyOptions, VerifyProgress,
@@ -438,6 +439,9 @@ struct Job {
     /// `--passive`: the archive asked after every crawl, with a client of its
     /// own timeout; a session gets it over the target's pool.
     passive: Option<PassiveStep>,
+    /// `--check-update`: the ask for a newer release, made once by `execute`
+    /// before the first target is touched.
+    update: Option<update::Checker>,
     /// `--browser`: how the browser is found and run; started by `execute`.
     #[cfg(feature = "browser")]
     browser: Option<BrowserOptions>,
@@ -588,6 +592,19 @@ impl Job {
             }),
             None => None,
         };
+        // The update check asks with the run's proxy and nothing else of
+        // the run's client (`update::client_options`).
+        let update = if cli.check_update {
+            match net::Client::new(update::client_options(proxy.as_deref())) {
+                Ok(client) => Some(update::Checker::new(client)),
+                Err(err) => {
+                    eprintln!("HTTP 客户端初始化失败 (更新检查): {err:#}");
+                    return Err(ERROR);
+                }
+            }
+        } else {
+            None
+        };
 
         let (targets, layout) = read_targets(cli)?;
         if targets.is_empty() {
@@ -628,6 +645,7 @@ impl Job {
             status,
             fuzz: (!fuzz.is_off()).then_some(fuzz),
             passive,
+            update,
             #[cfg(feature = "browser")]
             browser,
             unique: cli.unique,
@@ -671,6 +689,11 @@ impl Job {
 
     #[cfg_attr(not(feature = "browser"), allow(unused_mut))]
     async fn execute(mut self) -> i32 {
+        // `--check-update`: said before anything else of the run, whatever
+        // it comes to, and where it changes nothing if it comes to nothing.
+        if let Some(checker) = &self.update {
+            self.check_update(checker).await;
+        }
         // The browser is started here rather than in `build`: starting it
         // needs the runtime, and one serves every target of the run.
         #[cfg(feature = "browser")]
@@ -699,6 +722,24 @@ impl Job {
             browser.close().await;
         }
         code
+    }
+
+    /// `--check-update`: the latest release asked for and reported on
+    /// stderr. A check that fails is reported the same way and goes no
+    /// further: it is not the scan that failed.
+    async fn check_update(&self, checker: &update::Checker) {
+        let current = env!("CARGO_PKG_VERSION");
+        match checker.check(current).await {
+            Ok(update::Status::Outdated(release)) => {
+                self.ui
+                    .status(format!("新版本可用: {} (当前 {current})", release.version));
+                self.ui.status(format_args!("下载: {}", release.url));
+            }
+            Ok(update::Status::Current) => {
+                self.ui.status(format!("已是最新版本 ({current})"));
+            }
+            Err(err) => self.ui.status(format!("检查更新失败: {err}")),
+        }
     }
 
     /// `--browser`: start the browser and hand it to the crawler; `Ok(None)`

@@ -15,6 +15,7 @@
 //! - [`crawler`] scheduling: what is fetched, parsed and followed
 //! - `browser` headless rendering of JavaScript pages (`browser` feature)
 //! - [`passive`] what the Wayback Machine already holds for the target
+//! - [`update`]  the opt-in update check (`--check-update`)
 //! - [`verify`]  `-s` status validation
 //! - [`fuzz`]    `-z` directory fuzz
 //! - [`output`]  console report, CSV / JSON / TXT / HTML files
@@ -58,6 +59,7 @@ pub mod net;
 pub mod output;
 pub mod passive;
 pub mod rules;
+pub mod update;
 pub mod urlx;
 pub mod verify;
 
