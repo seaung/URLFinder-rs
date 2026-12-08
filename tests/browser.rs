@@ -5,8 +5,9 @@
 //! Skipped, as passing, where no Chromium-based browser is installed.
 #![cfg(feature = "browser")]
 
+use std::collections::BTreeSet;
 use std::process::{Command, Output};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use urlfinder_rs::browser::{Browser, BrowserOptions};
@@ -70,10 +71,33 @@ async fn app() -> MockServer {
     server
 }
 
+/// How long the page's scripts may go on after `load` in the tests.
+const WAIT: Duration = Duration::from_millis(1500);
+
+/// One browser at a time: the tests share the temp directory, and one of
+/// them looks at what a dropped browser leaves there.
+static ONE_AT_A_TIME: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// The profile directories this process's browsers have in the temp
+/// directory (they are named after the process).
+fn profiles() -> BTreeSet<String> {
+    let prefix = format!("urlfinder-browser-{}-", std::process::id());
+    std::fs::read_dir(std::env::temp_dir())
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .filter(|name| name.starts_with(&prefix))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// A browser, or `None` with a note where none is installed.
 async fn browser() -> Option<Arc<Browser>> {
     let options = BrowserOptions {
-        wait: Duration::from_millis(1500),
+        wait: WAIT,
         ..BrowserOptions::default()
     };
     match Browser::launch(options).await {
@@ -102,6 +126,7 @@ fn stderr(out: &Output) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_rendered_page_and_its_requests() {
+    let _turn = ONE_AT_A_TIME.lock().await;
     let Some(browser) = browser().await else {
         return;
     };
@@ -165,9 +190,10 @@ async fn the_rendered_page_and_its_requests() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_report_lists_what_the_page_requested() {
-    if browser().await.is_none() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let Some(browser) = browser().await else {
         return;
-    }
+    };
     let server = app().await;
     let out = run(&[
         "--browser",
@@ -180,6 +206,7 @@ async fn the_report_lists_what_the_page_requested() {
         "--no-banner",
         "--no-progress",
     ]);
+    browser.close().await;
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let stdout = stdout(&out);
     let line = |route: &str| {
@@ -205,6 +232,24 @@ async fn the_report_lists_what_the_page_requested() {
     // The status line names the browser.
     let stderr = stderr(&out);
     assert!(stderr.contains("Browser: "), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_browser_dropped_without_being_closed_leaves_nothing() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let before = profiles();
+    let Some(browser) = browser().await else {
+        return;
+    };
+    // The directory is there while the browser runs; dropping the handle
+    // (a run that ends where it stands) kills the browser and removes it,
+    // synchronously - nothing is left to clean up later.
+    assert!(
+        profiles().len() > before.len(),
+        "no profile directory appeared"
+    );
+    drop(browser);
+    assert_eq!(profiles(), before);
 }
 
 #[test]

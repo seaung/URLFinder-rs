@@ -10,8 +10,10 @@
 //!   [`PAGES`] pages render at once.
 //! - A page that does not render is no error: the results of its plain
 //!   fetch are kept.
-//! - [`Browser::close`] ends the browser with the run; a run that ends
-//!   another way kills it when the [`Browser`] is dropped.
+//! - [`Browser::close`] ends the browser with the run and removes its
+//!   profile; a browser that is dropped without being closed (a run that
+//!   ends where it stands) is killed by its `Drop`, and the profile goes
+//!   once the process is gone.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -43,6 +45,9 @@ const NAVIGATE: Duration = Duration::from_secs(30);
 const SETTLE: Duration = Duration::from_millis(150);
 /// How long the browser may take to end, before it is killed.
 const CLOSE: Duration = Duration::from_secs(3);
+/// How long a killed browser may take to be gone - the `Drop` of a browser
+/// that was never closed waits that long for its directory to be removable.
+const EXIT: Duration = Duration::from_secs(1);
 /// What is said when no browser is installed.
 const NOT_FOUND: &str = "未找到 Chromium 内核的浏览器 (Chrome / Edge / Chromium): 用 --browser-path 指定可执行文件, 或设置环境变量 CHROME";
 
@@ -280,18 +285,53 @@ impl Browser {
             let _ = browser.wait().await;
         })
         .await;
-        if browser.try_wait().ok().flatten().is_none() {
+        if running(&mut browser) {
             let _ = browser.kill().await;
         }
         drop(browser);
-        let _ = std::fs::remove_dir_all(&self.profile);
+        remove_profile(&self.profile);
     }
 }
 
 impl Drop for Browser {
     fn drop(&mut self) {
-        // After a normal end the directory is gone already.
-        let _ = std::fs::remove_dir_all(&self.profile);
+        // After a normal end the directory is gone already. A browser still
+        // running here was not closed (the run was dropped where it stood):
+        // it is killed, and the directory goes once the process ended - it
+        // holds its files open until then.
+        if let Ok(mut browser) = self.inner.try_lock() {
+            if running(&mut browser) {
+                if let Some(child) = browser.get_mut_child() {
+                    let _ = child.as_mut_inner().start_kill();
+                }
+                let until = std::time::Instant::now() + EXIT;
+                while running(&mut browser) && std::time::Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+        remove_profile(&self.profile);
+    }
+}
+
+/// Whether the browser's process is still running.
+fn running(browser: &mut Chromium) -> bool {
+    browser.get_mut_child().is_some() && browser.try_wait().ok().flatten().is_none()
+}
+
+/// Remove the profile directory; its last files are released a moment after
+/// the process ended, so a directory that resists is asked again for a second.
+fn remove_profile(profile: &std::path::Path) {
+    let until = std::time::Instant::now() + EXIT;
+    loop {
+        match std::fs::remove_dir_all(profile) {
+            Ok(()) => return,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) if std::time::Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => return,
+        }
     }
 }
 
