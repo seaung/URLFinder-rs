@@ -1,0 +1,134 @@
+# The release archives, built where they run and attached to the GitHub
+# Release of the tag: a push of a `v*` tag publishes, a manual run
+# (workflow_dispatch) only leaves the archives as artifacts of the run.
+#
+# Every target is packed by the Makefile or by scripts\build.bat - the same
+# `make dist` / `build.bat -Dist` as on a developer's machine - so an
+# archive holds what a local one holds: the binary with every feature,
+# README.md, LICENSE and the default config.yaml.
+#
+# The tag has to be `v<version>` with the version of Cargo.toml; the release
+# is marked as the latest one, which is what `--check-update` asks for.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  dist:
+    name: Pack (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux: static binaries (musl), each built on a runner of its own
+          # architecture, so the host's musl-gcc is all the cross toolchain
+          # they need.
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            pack: make dist TARGET=x86_64-unknown-linux-musl
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            pack: make dist TARGET=aarch64-unknown-linux-musl
+          # macOS: the Intel binary is cross-built on the ARM64 runner.
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            pack: make dist TARGET=aarch64-apple-darwin
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            pack: make dist TARGET=x86_64-apple-darwin
+          # Windows: the ARM64 binary is cross-built (the image's ARM64
+          # toolset links it; clang, which the image has too, compiles the C
+          # of rustls's ring for it).
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            pack: scripts\build.bat -Dist -Targets x86_64-pc-windows-msvc
+          - os: windows-2022
+            target: aarch64-pc-windows-msvc
+            pack: scripts\build.bat -Dist -Targets aarch64-pc-windows-msvc
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: musl tools
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      # An archive must not claim a version its binary does not have.
+      - name: The tag names the version of Cargo.toml
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          version=$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "tag $GITHUB_REF_NAME is not v$version, the version of Cargo.toml" >&2
+            exit 1
+          fi
+
+      - name: Pack
+        run: ${{ matrix.pack }}
+        env:
+          # The C of rustls's ring, and the static link, by the musl wrapper
+          # of the host's gcc; each pair applies to its own target only.
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: urlfinder-rs-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+          # The checksums are made once over every archive, by the release job.
+
+  release:
+    name: Release
+    needs: dist
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums over every archive
+        run: |
+          cd dist
+          sha256sum *.tar.gz *.zip > SHA256SUMS
+          cat SHA256SUMS
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/SHA256SUMS
+          fail_on_unmatched_files: true
+          # What `--check-update` reads: the release marked latest.
+          make_latest: true
+          # v1.2.3-rc1 and the like.
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true

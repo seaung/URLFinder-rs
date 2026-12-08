@@ -68,6 +68,8 @@ doc:
 # The archive: the binary, the docs, and the default config (`-i config.yaml`
 # then takes it). The config is written by the host's binary - one built for
 # another target does not run here - so that is built too when they differ.
+# COPYFILE_DISABLE: Apple's tar puts extended attributes in `._*` entries,
+# which only litter the archive on every other system.
 dist:
 	$(strip $(CARGO) build --release --locked $(FEATURE_FLAGS))
 	$(if $(OTHER),$(strip $(CARGO) build --release --locked $(FEATURE_FLAGS) $(TARGET_FLAGS)),)
@@ -76,7 +78,7 @@ dist:
 	install -m 755 "$(BIN)" "$(DIST)/$(NAME)/"
 	install -m 644 README.md LICENSE "$(DIST)/$(NAME)/"
 	"$(HOST_BIN)" -i "$(DIST)/$(NAME)/config.yaml"
-	tar -C "$(DIST)" -czf "$(DIST)/$(NAME).tar.gz" "$(NAME)"
+	COPYFILE_DISABLE=1 tar -C "$(DIST)" -czf "$(DIST)/$(NAME).tar.gz" "$(NAME)"
 	rm -rf "$(DIST)/$(NAME)"
 	@$(MAKE) --no-print-directory sums
 	@ls -l "$(DIST)"
