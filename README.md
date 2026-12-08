@@ -19,7 +19,7 @@
 - **域名归类**：主组 / Other 按公共后缀列表取可注册域名判断（`www.example.com.cn` → `example.com.cn`，不再像上游那样截成 `com.cn`），报告的 Domain 段把同一域名下的子域名和端口归为一组。
 - **输出**：控制台报告（按状态着色）、`--urls-only` 纯列表、`-o` 导出 JSON / CSV / HTML / TXT。结果走 stdout，banner / 状态 / 进度走 stderr，重定向和管道不受干扰。
 - **网络**：rustls（不依赖系统 OpenSSL）、HTTP/2、gzip / br / deflate、`-x` 代理、`-H` 自定义请求头、`--retry` 重试、`--host-concurrency` 单主机限速、`--max-body` 体积上限。
-- **体验**：Ctrl+C 优雅停止并输出已有结果（连按两次立即结束，退出码始终是 130）、`--completion` 生成 shell 补全、Windows 控制台直接显示中文、明确的退出码、收尾干净（见「开发」）。
+- **体验**：Ctrl+C 优雅停止并输出已有结果（连按两次立即结束，退出码始终是 130）、`--check-update` 启动时提示新版本（默认不联网）、`--completion` 生成 shell 补全、Windows 控制台直接显示中文、明确的退出码、收尾干净（见「开发」）。
 
 ## 安装
 
@@ -69,6 +69,8 @@ scripts\build.bat -Dist -Features none
 ```
 
 压缩包（`urlfinder-rs-0.5.0-windows-x86_64.zip`、`urlfinder-rs-0.5.0-linux-x86_64.tar.gz`……）里是二进制、`README.md`、`LICENSE` 和默认的 `config.yaml`，解压后 `-i config.yaml` 直接可用。交叉编译时本机的二进制也会一起构建：`config.yaml` 由它写出，为别的平台构建的二进制在本机跑不起来。`CARGO_TARGET_DIR` 照常生效。`dist/SHA256SUMS` 覆盖 `dist/` 下的全部压缩包，用 `sha256sum -c SHA256SUMS` 校验。
+
+GitHub Actions（`.github/workflows/release.yml`）用的是同一套脚本：推送 `v*` 标签（须与 `Cargo.toml` 的 `version` 一致，如 `v0.6.0`）后，6 个目标各在一台对应架构的机器上执行 `make dist TARGET=<triple>` 或 `scripts\build.bat -Dist -Targets <triple>`——Linux x86_64 / aarch64 的 musl 静态版、macOS x86_64 / aarch64、Windows x86_64 / aarch64——再把 6 个压缩包和一份合成的 `SHA256SUMS` 挂到该标签的 Release 上，并标记为最新版本（`--check-update` 读的就是它）。在 Actions 页面手动触发（`workflow_dispatch`）只产出各平台的压缩包作为构建产物，不发布。
 
 ### Shell 补全
 
@@ -132,6 +134,7 @@ urlfinder-rs -u https://example.com --browser -s all   # 无头浏览器渲染: 
 | `--cdx <URL>` | `--passive` 用的 CDX 接口地址，默认 `https://web.archive.org/cdx/search/cdx`，可换成自建 pywb |
 | `--unique` | 同一端点只保留一条链接：去掉 `#锚点`、`utm_*` / `fbclid` / `gclid` 等追踪参数并排序其余参数后相同的 URL 视为同一端点，见下文 |
 | `--max-body <MB>` | 响应体读取上限，单位 MB，默认 10 |
+| `--check-update` | 启动时向 GitHub 查询有没有新版本并提示（默认关闭；请求经 `-x` 代理，不影响结果与退出码），见下文 |
 | `--completion <SHELL>` | 生成 shell 自动补全脚本并退出（bash / zsh / fish / powershell / elvish） |
 | `-h, --help` / `-V, --version` | 帮助 / 版本 |
 
@@ -174,6 +177,20 @@ urlfinder-rs -u https://example.com --browser -s all   # 无头浏览器渲染: 
 - 视为同一端点：去掉 `utm_*`、`fbclid`、`gclid`、`_ga` 等追踪参数后，其余查询参数（含值）相同（忽略顺序）；`#锚点` 不算端点身份，哈希路由（`#/login`、`#!/login`）算。
 - 保持分开：参数值不同、参数名大小写不同、协议不同（`http` / `https`）、末尾斜杠不同。
 - 保留哪条：写得最短的那条（没有追踪参数和锚点的），并列时取先找到的；列表顺序不变。stderr 的 `Unique OK (N -> M, 合并 K)` 给出合并数量。
+
+## 更新提示（`--check-update`）
+
+默认不联网。加上 `--check-update` 后，启动时向 GitHub 查询一次最新版本，结果输出到 stderr，然后照常抓取：
+
+```text
+新版本可用: v0.6.0 (当前 0.5.0)
+下载: https://github.com/seaung/URLFinder-rs/releases/tag/v0.6.0
+```
+
+- 已是最新：`已是最新版本 (0.5.0)`；查询失败（离线、限流、超时）：`检查更新失败: <原因>`，扫描不受影响。
+- 只发一个请求（`GET https://api.github.com/repos/seaung/URLFinder-rs/releases/latest`，整个请求限时 3 秒），经 `-x` 代理；不带目标的 Cookie、`-a` / `-H` 请求头，并校验证书——它问的是 GitHub，不是目标。
+- 不改变 stdout、`-o` 写出的文件和退出码，可以和任何参数一起用；不抓取的运行（`-i` 写出配置、参数错误、`--completion`）不发请求。
+- 环境变量 `URLFINDER_UPDATE_URL` 可把查询地址换成镜像或自建接口（返回同样的 JSON：`tag_name` 必填，`html_url` 可选）。GitHub 对未认证的 API 请求按 IP 限流（每小时 60 次），触发时提示 `HTTP 403`，稍后再查即可。
 
 ## 输出
 
@@ -235,7 +252,7 @@ infoFind:            # 敏感信息规则, 分类名可以自定义
 
 ## 与上游的差异
 
-除了新增的参数（`-H`、`--retry`、`--verify-tls`、`--host-concurrency`、`-v`、`--urls-only`、`--no-*`、`--map-sources`、`--passive` / `--cdx`、`--unique`、`--max-body`、`--completion`、`-f -` 标准输入，以及 `browser` feature 下的 `--browser` / `--browser-path` / `--browser-wait`）和扩展的提取规则，还有这些有意的不同：
+除了新增的参数（`-H`、`--retry`、`--verify-tls`、`--host-concurrency`、`-v`、`--urls-only`、`--no-*`、`--map-sources`、`--passive` / `--cdx`、`--unique`、`--max-body`、`--completion`、`--check-update`、`-f -` 标准输入，以及 `browser` feature 下的 `--browser` / `--browser-path` / `--browser-wait`）和扩展的提取规则，还有这些有意的不同：
 
 | 行为 | 上游 | 本项目 |
 |---|---|---|
