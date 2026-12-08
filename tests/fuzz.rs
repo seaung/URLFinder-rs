@@ -370,7 +370,9 @@ impl Rng {
         let mut out = String::new();
         for _ in 0..self.below(max + 1) {
             if self.chance(70) {
-                out.push_str(self.pick(parts));
+                // Indexed straight: the piece is a `&str` already. Through
+                // `pick` it would be a `&&str` that rust-analyzer misreads.
+                out.push_str(parts[self.below(parts.len())]);
             } else {
                 out.push(self.any_char());
             }
