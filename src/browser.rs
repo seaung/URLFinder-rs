@@ -7,7 +7,7 @@
 //!   directories, Edge included on Windows) or named with `--browser-path`.
 //! - One browser serves a run. Every page is rendered in a browser context
 //!   of its own, so targets share neither cookies nor storage, and at most
-//!   [`PAGES`] pages render at once.
+//!   four pages render at once.
 //! - A page that does not render is no error: the results of its plain
 //!   fetch are kept.
 //! - [`Browser::close`] ends the browser with the run and removes its

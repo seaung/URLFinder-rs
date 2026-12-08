@@ -13,7 +13,7 @@
 //! - [`net`]     HTTP client (rustls, proxies, retries)
 //! - [`extract`] URL / script / information extraction from documents
 //! - [`crawler`] scheduling: what is fetched, parsed and followed
-//! - [`browser`] headless rendering of JavaScript pages (`browser` feature)
+//! - `browser` headless rendering of JavaScript pages (`browser` feature)
 //! - [`passive`] what the Wayback Machine already holds for the target
 //! - [`verify`]  `-s` status validation
 //! - [`fuzz`]    `-z` directory fuzz
