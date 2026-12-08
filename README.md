@@ -14,6 +14,7 @@
 - **敏感信息规则包**：在上游 5 类之后追加规则——不带引号的手机号 / 邮箱 / JWT，以及新分类 `AccessKey`（AWS / 阿里云 / 腾讯云）、`ApiKey`（Google / GitHub / GitLab / Slack / Stripe / OpenAI ...）、`PrivateKey`（PEM 头）、`Credential`（`password: "admin123"`、`.env` 里的赋值、硬编码的 `Authorization`、带账号密码的连接串）、`PrivateIp`（`10.x` / `172.16-31.x` / `192.168.x` / `169.254.x`）。`--no-extra-rules` 一次性关掉全部扩展，结果集与上游一致（只少掉上游的无效链接，见「与上游的差异」）。
 - **验证与 Fuzz**：`-s` 验证状态码、大小、标题和 302 跳转；`-z 1/2/3` 做目录递减 / 两级 / 三级组合 Fuzz；`jsFuzzPath` 探测脚本目录。
 - **被动收集**：`--passive` 向 Wayback Machine（或 `--cdx` 指定的自建 CDX）查询目标存档过的 URL，去重后并入结果，和抓到的链接一起验证、导出。
+- **无头浏览器渲染**：可选 feature `browser`，`--browser` 用本机安装的 Chrome / Edge / Chromium 渲染 SPA 页面——读脚本跑完后的 DOM，并记下页面发出的请求（XHR / fetch、动态加载的脚本）及其实际状态码。
 - **端点去重**：`--unique` 把只有锚点、追踪参数或参数顺序不同的 URL 合并为一个端点，`-s` 验证也随之少发请求。
 - **域名归类**：主组 / Other 按公共后缀列表取可注册域名判断（`www.example.com.cn` → `example.com.cn`，不再像上游那样截成 `com.cn`），报告的 Domain 段把同一域名下的子域名和端口归为一组。
 - **输出**：控制台报告（按状态着色）、`--urls-only` 纯列表、`-o` 导出 JSON / CSV / HTML / TXT。结果走 stdout，banner / 状态 / 进度走 stderr，重定向和管道不受干扰。
@@ -35,13 +36,17 @@ cargo build --release
 
 ### 可选功能
 
-默认构建只有正则、DOM 和启发式提取；语法树提取是可选 feature，不影响默认构建：
+默认构建只有正则、DOM 和启发式提取；语法树提取与无头浏览器渲染是可选 feature，不影响默认构建：
 
 ```bash
 cargo build --release --features ast
+cargo build --release --features browser
+cargo build --release --features ast,browser
 ```
 
 `ast`：用 oxc 解析 JavaScript / TypeScript（`.js` / `.mjs` / `.cjs` / `.ts` / `.tsx` / `.jsx`，以及 HTML 页面里的内联 `<script>`），读出正则和启发式无法看到完整值的引用——字符串拼接 `"/api/" + "users"`、模板字符串 `` `/api/${base}/users` ``、`[...].join()`、常量与常量对象属性（`fetch(cfg.api.list)`）。解析前先无递归地估算语法树的栈深度，嵌套过深的文本不交给解析器；解析在独立的大栈线程上进行；解析器放弃的文本（如 Flow）留给其他提取方式。结果只多不少：`--no-extra-rules` 下同样关闭。
+
+`browser`：用本机已安装的 Chrome / Edge / Chromium 渲染页面，见「无头浏览器渲染（`--browser`）」。不带 `fetcher`：程序不会在运行时下载浏览器，找不到时给出 `--browser-path` 的提示。
 
 ### Shell 补全
 
@@ -66,6 +71,7 @@ urlfinder-rs -f targets.txt -s 200 -o out/             # 批量: 只保留 200, 
 echo https://example.com | urlfinder-rs -f -           # 从标准输入读取目标
 urlfinder-rs -ff targets.txt -o all.json               # 多个目标合并成一份结果
 urlfinder-rs -u https://example.com --passive -s all   # 并入 Wayback Machine 存档过的 URL, 一起验证
+urlfinder-rs -u https://example.com --browser -s all   # 无头浏览器渲染: SPA 页面里由 JS 生成的链接, 以及页面发出的请求 (需要 browser feature)
 ```
 
 ## 命令行参数
@@ -95,8 +101,11 @@ urlfinder-rs -u https://example.com --passive -s all   # 并入 Wayback Machine 
 | `-v, --verbose` | 输出详细信息：配置来源、各阶段的请求数。有请求失败时，不带 `-v` 也会在 `Spider OK` / `Validate OK` / `Fuzz OK` 后面标出失败数 |
 | `--urls-only` | 只输出 URL 列表（每行一个），便于交给其他工具 |
 | `--no-color` / `--no-banner` / `--no-progress` | 关闭颜色 / banner / 进度条 |
-| `--no-extra-rules` | 只用上游的规则提取：关闭 DOM 解析、启发式匹配、source map 扫描、语法树提取和敏感信息规则包，结果集与上游一致（由差分测试保证，只少掉上游的无效链接） |
+| `--no-extra-rules` | 只用上游的规则提取：关闭 DOM 解析、启发式匹配、source map 扫描、语法树提取、浏览器渲染和敏感信息规则包，结果集与上游一致（由差分测试保证，只少掉上游的无效链接） |
 | `--map-sources` | 把 source map 的 `sources` 列为链接 |
+| `--browser` | 用无头浏览器渲染页面（需要 `browser` feature，默认构建里没有这个参数）：脚本跑完后读取 DOM，并记下页面发出的请求及其状态码，见下文 |
+| `--browser-path <PATH>` | 浏览器可执行文件（配合 `--browser`；默认自动查找，也读环境变量 `CHROME`） |
+| `--browser-wait <MS>` | 页面 `load` 之后继续等待的毫秒数（配合 `--browser`，默认 2000）：给页面脚本随后发出的请求（轮询、懒加载）留出时间 |
 | `--passive` | 被动收集：查询 Wayback Machine 存档过的目标 URL 并并入结果，见下文 |
 | `--cdx <URL>` | `--passive` 用的 CDX 接口地址，默认 `https://web.archive.org/cdx/search/cdx`，可换成自建 pywb |
 | `--unique` | 同一端点只保留一条链接：去掉 `#锚点`、`utm_*` / `fbclid` / `gclid` 等追踪参数并排序其余参数后相同的 URL 视为同一端点，见下文 |
@@ -124,6 +133,17 @@ urlfinder-rs -u https://example.com --passive -s all   # 并入 Wayback Machine 
 - 目标是 `example.com` 或 `www.example.com` 时，两个名字都会查（同一个站点可能以任一名字存档）；子域名、IP 只查自己。
 - 只查存档索引，不会去抓存档页面，也不会向目标多发请求（`-s` 验证除外）。接口不通或返回非 200 时只在 stderr 提示 `Passive 失败 (<主机>): ...`，不影响退出码；CDX 请求有独立的 60 秒超时。`-ff` 时每个目标的主机各查一次。
 - 返回条数达到上限时提示 `可能有更多`，可以换自建 CDX（`--cdx http://127.0.0.1:8080/cdx`，pywb 等）或用 `-d` 缩小范围。
+
+## 无头浏览器渲染（`--browser`）
+
+需要 `browser` feature（`cargo build --release --features browser`）。单页应用的链接由 JS 生成，服务端返回的只是空壳，正则、DOM 和语法树都读不到；`--browser` 在普通抓取之后把每个 HTML 页面再放进无头浏览器里跑一遍：
+
+- **读渲染后的 DOM**：页面 `load` 之后再等 `--browser-wait`（默认 2000 ms），读取脚本跑完后的 DOM，用同样的规则提取；标题取脚本设置的那个。
+- **记下页面发出的请求**：XHR / fetch、脚本、样式、图片等，连同它们实际拿到的状态码和正文长度一起记入结果，`Source` 为页面地址，`-s` 验证时不再重复请求；没有响应的（被 CORS 拦下、超时）留给 `-s` 验证。页面自己加载的脚本归入 JS 列表，在 `-m 2` / `-m 3` 下照常解析。
+- **浏览器**：一次运行只启动一个，自动查找本机安装的 Chrome / Edge / Chromium（环境变量 `CHROME` 也生效），或用 `--browser-path` 指定。每个页面在独立的浏览器上下文里渲染（不共享 cookie、存储），最多同时渲染 4 个页面；运行结束（包括 Ctrl+C）时浏览器随之关闭，临时 profile 目录一并删除。`-a`、`-x`（不带账号密码的）、`--verify-tls` 同样作用于浏览器。
+- **注意**：渲染会执行页面的脚本，脚本发出的请求（包括 `-m 3` 下本工具自己不会请求的 `risks` 路由）不受本工具控制；`-m 3` 下这类路由仍只记录、不标状态码。渲染属于扩展功能，与 `--no-extra-rules` 互斥；没有安装浏览器时启动即报错退出（退出码 1），不会悄悄退回普通抓取。
+
+页面渲染失败不影响结果：该页面以普通抓取的结果为准。
 
 ## 端点去重（`--unique`）
 
@@ -193,7 +213,7 @@ infoFind:            # 敏感信息规则, 分类名可以自定义
 
 ## 与上游的差异
 
-除了新增的参数（`-H`、`--retry`、`--verify-tls`、`--host-concurrency`、`-v`、`--urls-only`、`--no-*`、`--map-sources`、`--passive` / `--cdx`、`--unique`、`--max-body`、`--completion`、`-f -` 标准输入）和扩展的提取规则，还有这些有意的不同：
+除了新增的参数（`-H`、`--retry`、`--verify-tls`、`--host-concurrency`、`-v`、`--urls-only`、`--no-*`、`--map-sources`、`--passive` / `--cdx`、`--unique`、`--max-body`、`--completion`、`-f -` 标准输入，以及 `browser` feature 下的 `--browser` / `--browser-path` / `--browser-wait`）和扩展的提取规则，还有这些有意的不同：
 
 | 行为 | 上游 | 本项目 |
 |---|---|---|
@@ -250,6 +270,8 @@ async fn main() -> anyhow::Result<()> {
 
 模块划分：`config`（YAML 配置；追加的敏感信息规则在 `config::EXTRA_INFO_FIND`）→ `crawler`（调度与抓取）→ `verify`（`-s` 验证）→ `fuzz`（`-z`）→ `output`（报告）；`extract` 负责从文档中提取引用与信息，`net` 是 HTTP 客户端，`rules` 是规则编译。`Crawler::new` 的最后一个参数为 `false` 时关闭全部扩展，得到上游的结果集。
 
+可选 feature 下还有：`browser`（`urlfinder_rs::browser`，`Browser::launch(BrowserOptions)` 启动一次、`Crawler::with_browser(browser)` 交给抓取器、`Browser::render(url)` 单独渲染一个页面得到 `Rendered { html, requests }`，用完 `close().await`）；`ast` 不需要调用方做任何事，`Extractor::extract` 自动多出语法树这一遍。
+
 ## 退出码
 
 | 代码 | 含义 |
@@ -281,6 +303,8 @@ URLFINDER_UPSTREAM=<GOPATH>/bin/URLFinder cargo test --release --test benchmark 
 - `-s` 验证：两边都列出的链接，状态码与大小相同。
 
 多出来的链接只打印、不断言，那正是扩展的意义。设置 `URLFINDER_DIFF_OUT=<目录>` 可把两边每次运行的 JSON 报告保留下来对照。
+
+可选 feature 的测试（`cargo test --features ast`、`cargo test --features browser`）：`ast` 的用例在 `extract` 模块内（拼接、模板字符串、常量、深度超限的文本不交给解析器）；`tests/browser.rs` 用本地 mock 搭一个单页应用，走库 API 渲染一遍、再走二进制 `--browser` 跑一遍，断言渲染后的 DOM、页面发出的每个请求及其状态码和正文长度，以及 `--browser` 与 `--no-extra-rules`、`--browser-path` 的互斥校验——本机没有安装浏览器时打印原因并跳过。
 
 模糊测试（`tests/fuzz.rs`）不依赖外部框架：一个固定种子的生成器把随机拼出来的 URL、文档、规则和配置喂给纯函数部分——解析不出错、解析出的 URL 一定合法、站点内容在报告里只能是文本。默认每个用例 1000 个种子，`URLFINDER_FUZZ_ITERS=<n>` 加量，失败信息会给出种子，`URLFINDER_FUZZ_SEED=<n>` 可复现。
 
