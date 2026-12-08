@@ -354,7 +354,7 @@ impl Rng {
 
     /// A number below `n` (`n` > 0).
     fn below(&mut self, n: usize) -> usize {
-        (self.next() % n as u64) as usize
+        usize::try_from(self.next() % n as u64).unwrap_or(0)
     }
 
     fn chance(&mut self, percent: u64) -> bool {
@@ -390,7 +390,8 @@ impl Rng {
             (0x1F300, 0x100),
             (0xFF00, 0x100),
         ]);
-        char::from_u32(first + self.below(count as usize) as u32).unwrap_or('?')
+        char::from_u32(first + u32::try_from(self.below(count as usize)).unwrap_or(0))
+            .unwrap_or('?')
     }
 
     /// Fails naming the seed and the input, so the case replays.
@@ -578,7 +579,7 @@ fn hostile_result(rng: &mut Rng) -> TargetResult {
         link.redirect = rng.text(&hostile, 8);
         link.status = rng.text(&["200", "302", "timeout", "疑似危险路由", "<script>"], 3);
         link.size = rng.text(&["123", "", "-1", "<x>"], 2);
-        link.depth = rng.below(4) as u8;
+        link.depth = u8::try_from(rng.below(4)).unwrap_or(0);
         if rng.chance(25) {
             result.fuzz.push(link);
         } else {

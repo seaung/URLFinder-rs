@@ -192,6 +192,24 @@ pub struct Cli {
     #[arg(long = "passive")]
     pub passive: bool,
 
+    /// 用无头浏览器渲染页面 (SPA 等由 JS 生成内容的站点): 页面脚本跑完后读取 DOM, 并记下页面发出的请求; 需要本机已安装 Chrome / Edge / Chromium
+    #[cfg_attr(feature = "browser", arg(long = "browser"))]
+    #[cfg_attr(not(feature = "browser"), arg(skip), allow(dead_code))]
+    pub browser: bool,
+
+    /// 浏览器可执行文件路径 (配合 --browser; 默认自动查找, 也读环境变量 CHROME)
+    #[cfg_attr(feature = "browser", arg(long = "browser-path", value_name = "PATH"))]
+    #[cfg_attr(not(feature = "browser"), arg(skip), allow(dead_code))]
+    pub browser_path: Option<PathBuf>,
+
+    /// 页面加载完成后继续等待的时间, 单位毫秒 (配合 --browser, 默认 2000): 给页面脚本随后发出的请求留出时间
+    #[cfg_attr(
+        feature = "browser",
+        arg(long = "browser-wait", default_value = "2000", value_name = "MS")
+    )]
+    #[cfg_attr(not(feature = "browser"), arg(skip), allow(dead_code))]
+    pub browser_wait: u64,
+
     /// CDX 接口地址, 配合 --passive (默认 https://web.archive.org/cdx/search/cdx, 可换成自建 pywb)
     #[arg(long = "cdx", value_name = "URL")]
     pub cdx: Option<String>,

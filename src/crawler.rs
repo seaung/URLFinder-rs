@@ -9,7 +9,10 @@
 //! - a document is requested once even when many pages link to it;
 //! - static assets (images, fonts, archives ...) are listed but not downloaded;
 //! - style sheets and source maps are fetched for scanning even when a blacklist
-//!   keeps them out of the report (extended mode only).
+//!   keeps them out of the report (extended mode only);
+//! - with a browser (`browser` feature, `--browser`) an HTML page is rendered
+//!   after its plain fetch: the DOM as its scripts left it is read too, and
+//!   the requests the page made are recorded with what they answered.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -21,6 +24,9 @@ use crate::model::{InfoRecord, Link, LinkKind, LinkOrigin, TargetResult};
 use crate::net::{self, Need};
 use crate::rules::{Rule, RuleSet};
 use crate::urlx::{self, Base, Resolver};
+
+#[cfg(feature = "browser")]
+use crate::browser::Browser;
 
 /// Crawl behaviour, from the CLI flags and the config file.
 #[derive(Debug, Clone)]
@@ -88,6 +94,9 @@ pub struct Crawler {
     opts: CrawlOptions,
     only: Option<Rule>,
     on_progress: Option<ProgressCallback>,
+    /// Renders HTML pages once their scripts ran (`browser` feature).
+    #[cfg(feature = "browser")]
+    browser: Option<Arc<Browser>>,
 }
 
 struct Shared {
@@ -132,6 +141,9 @@ struct Parsed {
     found: Found,
     /// Kind of the document, from its URL, content type and content.
     kind: DocKind,
+    /// The requests the rendered page made (`browser` feature).
+    #[cfg(feature = "browser")]
+    observed: Vec<crate::browser::Observed>,
 }
 
 struct State {
@@ -178,6 +190,8 @@ impl Crawler {
             opts,
             only,
             on_progress: None,
+            #[cfg(feature = "browser")]
+            browser: None,
         })
     }
 
@@ -199,7 +213,19 @@ impl Crawler {
             opts: self.opts,
             only: self.only,
             on_progress: self.on_progress,
+            #[cfg(feature = "browser")]
+            browser: self.browser,
         }
+    }
+
+    /// Render HTML pages with the browser (`browser` feature): after the
+    /// plain fetch, the page's DOM as its scripts left it is read too, and
+    /// the requests the page made are recorded with what they answered.
+    /// A page that does not render keeps its plain results.
+    #[cfg(feature = "browser")]
+    pub fn with_browser(mut self, browser: Arc<Browser>) -> Self {
+        self.browser = Some(browser);
+        self
     }
 
     pub fn options(&self) -> &CrawlOptions {
@@ -246,6 +272,8 @@ impl Crawler {
                     client: self.shared.client.clone(),
                     rules: Arc::clone(&self.shared.rules),
                     extra: self.shared.extra,
+                    #[cfg(feature = "browser")]
+                    browser: self.browser.clone(),
                 };
                 let tx = tx.clone();
                 tokio::spawn(async move {
@@ -315,7 +343,8 @@ impl Crawler {
 
     fn process(&self, state: &mut State, done: Done) {
         let Done { task, result } = done;
-        let parsed = match result {
+        #[cfg_attr(not(feature = "browser"), allow(unused_mut))]
+        let mut parsed = match result {
             Ok(parsed) => parsed,
             Err(err) => {
                 state.result.errors += 1;
@@ -323,10 +352,14 @@ impl Crawler {
                 return;
             }
         };
+        // What the rendered page asked for (`browser` feature).
+        #[cfg(feature = "browser")]
+        let observed = std::mem::take(&mut parsed.observed);
         let Parsed {
             fetched,
             found,
             kind: doc_kind,
+            ..
         } = parsed;
         state.result.crawled += 1;
 
@@ -436,6 +469,38 @@ impl Crawler {
                     kind,
                     Level::Child,
                 );
+            }
+        }
+        // The browser made the page's requests already: what they answered
+        // is recorded, so that `-s` does not ask again. The risk routes of
+        // mode 3 stay as they are: the tool did not request them.
+        #[cfg(feature = "browser")]
+        for request in observed {
+            let kind = if request.script {
+                LinkKind::Js
+            } else {
+                LinkKind::Url
+            };
+            let Some(key) = resolver.resolve(&request.url, kind) else {
+                continue;
+            };
+            self.add_link(
+                state,
+                &resolver,
+                &task,
+                &source,
+                &request.url,
+                LinkOrigin::Browser,
+                kind,
+                Level::Child,
+            );
+            if let Some(link) = state.result.find_mut(&key) {
+                let risky = self.opts.mode == 3 && urlx::is_risk_url(&key, &self.opts.risks);
+                if let Some(status) = request.status {
+                    if !link.verified && !risky {
+                        link.record_response(status, None, request.size.unwrap_or(0), None);
+                    }
+                }
             }
         }
     }
@@ -572,6 +637,9 @@ struct Worker {
     client: net::Client,
     rules: Arc<RuleSet>,
     extra: bool,
+    /// Renders HTML pages after their scripts ran (`browser` feature).
+    #[cfg(feature = "browser")]
+    browser: Option<Arc<Browser>>,
 }
 
 impl Worker {
@@ -588,6 +656,8 @@ impl Worker {
         let content_type = fetched.content_type.as_deref();
         let mut kind = DocKind::Text;
         let mut found = Found::default();
+        #[cfg(feature = "browser")]
+        let mut observed = Vec::new();
         if !net::is_binary(content_type, &fetched.body) {
             let is_html = detect_kind(&fetched.url, content_type, "") == DocKind::Html;
             let text = net::decode_text(content_type, &fetched.body, is_html).text;
@@ -603,6 +673,19 @@ impl Worker {
             } else {
                 extractor.upstream_only().extract(&doc)
             };
+            // The page rendered by the browser, after its scripts ran.
+            #[cfg(feature = "browser")]
+            if self.extra && kind == DocKind::Html {
+                if let Some(rendered) = self.render(&fetched.url).await {
+                    let doc = Document {
+                        url: &fetched.url,
+                        content_type: Some("text/html; charset=utf-8"),
+                        text: &rendered.html,
+                    };
+                    found.merge(Extractor::new(&self.rules).extract(&doc));
+                    observed = rendered.requests;
+                }
+            }
         }
         Done {
             task,
@@ -610,8 +693,18 @@ impl Worker {
                 fetched,
                 found,
                 kind,
+                #[cfg(feature = "browser")]
+                observed,
             }),
         }
+    }
+
+    /// `url` in the browser, when there is one; `None` when there is none
+    /// or the page does not render, in which case its plain results stand.
+    #[cfg(feature = "browser")]
+    async fn render(&self, url: &str) -> Option<crate::browser::Rendered> {
+        let browser = self.browser.as_ref()?;
+        browser.render(url).await.ok()
     }
 }
 

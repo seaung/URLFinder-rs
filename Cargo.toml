@@ -40,6 +40,11 @@ oxc_span = { version = "=0.75.1", optional = true }
 # BinaryOperator and its kind, for the value walker.
 oxc_syntax = { version = "=0.75.1", optional = true }
 
+# 可选依赖（feature = "browser"）：无头渲染。浏览器须已安装（Chrome / Edge / Chromium），
+# 不下载浏览器，所以不启用 chromiumoxide 的 fetcher 功能；精确锁定版本，它的 API 还在 0.x。
+chromiumoxide = { version = "=0.9.1", default-features = false, features = ["bytes"], optional = true }
+futures = { version = "0.3", optional = true }
+
 tokio = { version = "1.47", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
 
 # 默认 TLS = rustls + ring（无需 NASM / cmake，便于交叉编译）。
@@ -67,6 +72,8 @@ tempfile = "3.19"
 [features]
 # AST 提取后端（oxc）：JS/TS 按语法树取值，能还原字符串拼接、模板字符串与常量。
 ast = ["dep:oxc_parser", "dep:oxc_allocator", "dep:oxc_ast", "dep:oxc_span", "dep:oxc_syntax"]
+# 无头浏览器渲染（chromiumoxide）：页面 JS 跑完后读 DOM，并记下页面发出的请求。
+browser = ["dep:chromiumoxide", "dep:futures"]
 
 [profile.release]
 opt-level = 3

@@ -27,6 +27,8 @@ pub enum LinkOrigin {
     Heuristic,
     /// JavaScript AST (`ast` feature): values the heuristics cannot read.
     Ast,
+    /// Headless browser (`browser` feature): requests the rendered page made.
+    Browser,
     /// Source map (`*.map`).
     SourceMap,
     /// `-z` / `jsFuzzPath` brute force.

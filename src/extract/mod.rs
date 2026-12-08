@@ -80,6 +80,43 @@ pub struct Found {
     pub map_sources: Vec<String>,
 }
 
+impl Found {
+    /// Add what another read of the same page found (the DOM after its
+    /// scripts ran): the references and the hits that are not there yet.
+    /// The title of `other` wins when it has one: a script sets the real
+    /// title, the served page often holds a placeholder.
+    pub fn merge(&mut self, other: Found) {
+        let Found {
+            js,
+            urls,
+            info,
+            title,
+            base_href: _,
+            source_map: _,
+            map_sources: _,
+        } = other;
+        for (mine, theirs) in [(&mut self.js, js), (&mut self.urls, urls)] {
+            for r in theirs {
+                if !mine.iter().any(|x| x.reference == r.reference) {
+                    mine.push(r);
+                }
+            }
+        }
+        for hit in info {
+            let known = self
+                .info
+                .iter()
+                .any(|h| h.category == hit.category && h.value == hit.value);
+            if !known {
+                self.info.push(hit);
+            }
+        }
+        if title.is_some() {
+            self.title = title;
+        }
+    }
+}
+
 /// Runs the extraction passes over documents.
 #[derive(Debug, Clone)]
 pub struct Extractor<'a> {
@@ -885,6 +922,30 @@ mod tests {
         let found = Extractor::new(rules()).extract(&html_doc(html));
         assert_eq!(ast(&found.urls), ["/a/b", "/d/e"]);
         assert!(ast(&found.js).is_empty());
+    }
+
+    #[test]
+    fn merging_the_rendered_page_adds_what_is_new() {
+        let plain = Extractor::new(rules()).extract(&html_doc(
+            r#"<title>加载中</title><a href="/a">a</a><p>13800138000</p>"#,
+        ));
+        let rendered = Extractor::new(rules()).extract(&html_doc(
+            r#"<title>控制台</title><a href="/a">a</a><a href="/b">b</a><p>13800138000</p>"#,
+        ));
+        let mut found = plain;
+        found.merge(rendered.clone());
+        // The title the script set, each reference and each hit once, the
+        // ones only the rendered page has added.
+        assert_eq!(found.title.as_deref(), Some("控制台"));
+        let mut urls = refs(&found.urls);
+        urls.sort();
+        assert_eq!(urls, ["/a", "/b"]);
+        assert_eq!(found.info.len(), 1);
+        // Merging the rendered page again changes nothing.
+        found.merge(rendered);
+        assert_eq!(found.info.len(), 1);
+        assert_eq!(found.urls.len(), 2);
+        assert_eq!(found.title.as_deref(), Some("控制台"));
     }
 
     #[test]

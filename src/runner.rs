@@ -22,6 +22,9 @@ use std::time::Duration;
 use clap::error::ErrorKind;
 use indicatif::{ProgressBar, ProgressStyle};
 use tokio::sync::{watch, Notify};
+
+#[cfg(feature = "browser")]
+use urlfinder_rs::browser::{Browser, BrowserOptions};
 use urlfinder_rs::config::{self, Config};
 use urlfinder_rs::crawler::{CrawlOptions, CrawlProgress, Crawler, ProgressCallback};
 use urlfinder_rs::fuzz::{self, FuzzMode, FuzzOptions, Fuzzer};
@@ -435,6 +438,9 @@ struct Job {
     /// `--passive`: the archive asked after every crawl, with a client of its
     /// own timeout; a session gets it over the target's pool.
     passive: Option<PassiveStep>,
+    /// `--browser`: how the browser is found and run; started by `execute`.
+    #[cfg(feature = "browser")]
+    browser: Option<BrowserOptions>,
     /// `--unique`
     unique: bool,
     /// `-d`: the pattern and the compiled rule.
@@ -525,6 +531,32 @@ impl Job {
             .clone()
             .filter(|p| !p.trim().is_empty())
             .or_else(|| (!config.proxy.is_empty()).then(|| config.proxy.clone()));
+        // `--browser` renders pages with their scripts: an extended pass, so
+        // it has no place next to `--no-extra-rules`. The browser is asked
+        // for what the plain client sends and connects through.
+        #[cfg(feature = "browser")]
+        let browser = if cli.browser {
+            if cli.no_extra_rules {
+                return Err(parameter(
+                    "--browser 不能与 --no-extra-rules 一起使用: 渲染属于扩展功能",
+                ));
+            }
+            Some(BrowserOptions {
+                path: cli.browser_path.clone(),
+                wait: Duration::from_millis(cli.browser_wait),
+                user_agent: headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+                    .map(|(_, value)| value.clone()),
+                proxy: proxy.clone(),
+                verify_tls: cli.verify_tls,
+            })
+        } else if cli.browser_path.is_some() {
+            return Err(parameter("--browser-path 需要与 --browser 一起使用"));
+        } else {
+            None
+        };
+
         let client = net::Client::new(ClientOptions {
             timeout: Duration::from_secs(timeout as u64),
             proxy: proxy.clone(),
@@ -596,6 +628,8 @@ impl Job {
             status,
             fuzz: (!fuzz.is_off()).then_some(fuzz),
             passive,
+            #[cfg(feature = "browser")]
+            browser,
             unique: cli.unique,
             only,
             writer: match (&cli.output, cli.urls_only) {
@@ -635,7 +669,15 @@ impl Job {
         })
     }
 
-    async fn execute(self) -> i32 {
+    #[cfg_attr(not(feature = "browser"), allow(unused_mut))]
+    async fn execute(mut self) -> i32 {
+        // The browser is started here rather than in `build`: starting it
+        // needs the runtime, and one serves every target of the run.
+        #[cfg(feature = "browser")]
+        let browser = match self.start_browser().await {
+            Ok(browser) => browser,
+            Err(code) => return code,
+        };
         // The first Ctrl+C ends the run gracefully, a second one ends it now,
         // dropping `scan_all` where it stands. Both leave through `run`, the
         // program's one exit, which shuts the runtime down first.
@@ -650,7 +692,35 @@ impl Job {
                 pressed.notify_one();
             }
         });
-        self.until_stopped(stop, &again).await
+        let code = self.until_stopped(stop, &again).await;
+        // However the run ended, the browser ends with it.
+        #[cfg(feature = "browser")]
+        if let Some(browser) = browser {
+            browser.close().await;
+        }
+        code
+    }
+
+    /// `--browser`: start the browser and hand it to the crawler; `Ok(None)`
+    /// without the flag, `Err(code)` with the message shown.
+    #[cfg(feature = "browser")]
+    async fn start_browser(&mut self) -> Result<Option<Arc<Browser>>, i32> {
+        let Some(options) = self.browser.take() else {
+            return Ok(None);
+        };
+        match Browser::launch(options).await {
+            Ok(browser) => {
+                if let Some(version) = browser.version().await {
+                    self.ui.status(format!("Browser: {version}"));
+                }
+                self.crawler = self.crawler.clone().with_browser(Arc::clone(&browser));
+                Ok(Some(browser))
+            }
+            Err(err) => {
+                self.ui.status(err);
+                Err(ERROR)
+            }
+        }
     }
 
     /// The run of [`scan_all`](Self::scan_all), cut short by the second
