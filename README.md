@@ -347,15 +347,13 @@ URLFINDER_UPSTREAM=<GOPATH>/bin/URLFinder cargo test --release --test benchmark 
 
 模糊测试（`tests/fuzz.rs`）不依赖外部框架：一个固定种子的生成器把随机拼出来的 URL、文档、规则和配置喂给纯函数部分——解析不出错、解析出的 URL 一定合法、站点内容在报告里只能是文本。默认每个用例 1000 个种子，`URLFINDER_FUZZ_ITERS=<n>` 加量，失败信息会给出种子，`URLFINDER_FUZZ_SEED=<n>` 可复现。
 
-基准（`tests/benchmark.rs`）对三组配置（默认 `-m 1`、`-s all -m 2`、`--no-extra-rules`）各跑 `-f` 和 `-ff`，每个 5 次取最快的一次，断言耗时不超过上游的 1/3、峰值内存低于 500 MB，并要求两边都报告了链接、每次运行的链接数一致。结果见 [docs/ROADMAP.md](docs/ROADMAP.md) 的「验收标准」。
+基准（`tests/benchmark.rs`）对三组配置（默认 `-m 1`、`-s all -m 2`、`--no-extra-rules`）各跑 `-f` 和 `-ff`，每个 5 次取最快的一次，断言耗时不超过上游的 1/3、峰值内存低于 500 MB，并要求两边都报告了链接、每次运行的链接数一致。
 
 退出、收尾与连接：
 
 - `-f` 的每个目标使用自己的连接池：目标结束后连接随之关闭，而不是留在整个运行共用的池里等到结束——上千个目标的运行不会同时挂着上万个套接字，结果输出之后的收尾也只剩最后一个目标的连接。
 - 本机临时没有可用端口的连接失败会自动重试，与 `--retry` 无关。扫描器自己关闭的每条连接都要在 TIME_WAIT 里待两分钟，连续大量扫描（Windows 默认只有 16384 个动态端口）会把它们用完，`connect` 立刻返回 `os error 10048`；重试至少 6 次，等待逐次翻倍（150 ms 起、最长 2 s），只在真的没端口时付出这个代价，第一批 TIME_WAIT 到期后就好了。重试后仍失败的请求不再静默：`Spider OK (3 failed)`、`Validate OK (2 failed)`、`Fuzz OK (1 failed)` 不带 `-v` 也显示，一无所获的目标给出最后一个失败请求的原因。stdout 和退出码不变。
 - `main` 先关掉 tokio 运行时（工作线程全部结束）再退出。带着还活着的网络线程直接 `process::exit`，在装有网络管控类软件的机器上可能在进程拆卸时崩溃（Windows 事件日志里的故障模块是它注入的 DLL）。运行时关闭期间仍持有一个 Ctrl+C 监听者：tokio 的处理器在没有监听者时会把按键交还给系统默认处理器，那会让退出码变成 `STATUS_CONTROL_C_EXIT` 而不是 130。
-
-开发计划见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
 ## 许可
 
